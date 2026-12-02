@@ -4,10 +4,10 @@ A local, CLI-first video assembly studio, operated end to end by Shyne from a te
 
 Full build specification: [BRIEF.md](BRIEF.md).
 
-## How this repo works (Shyne ↔ AG handoff)
+## How this repo works
 
 - `BRIEF.md` — the build brief, written by Shyne. Source of truth for what to build.
-- **AG builds in this repo.** Clone it, build against the brief, commit and push the `cutforge/` package, README updates, and `tests/` here.
+- **The build happens in this repo.** Clone it, build against the brief, commit and push the `cutforge/` package, README updates, and `tests/` here.
 - `AUDIT.md` — Shyne's audit of the returned build against the brief's five acceptance tests, written back into this repo. Audit findings also land as GitHub issues.
 - Mark approves direction and merges; the repo carries everything else.
 
