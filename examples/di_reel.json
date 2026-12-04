@@ -1,0 +1,152 @@
+{
+  "title": "Behind the Mask — DI Invitation Reel",
+  "lane": "behind-the-mask-shorts",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "size_cap_mb": 45,
+  "gap_seconds": 0.4,
+  "crossfade": false,
+  "loop_guard": {
+    "enabled": true,
+    "window_seconds": 20,
+    "max_unique_motion_seconds": 9
+  },
+  "segments": [
+    {
+      "id": "hook",
+      "timings": "audio/di_reel.timings.json",
+      "phrases": [0, 1],
+      "visual": {
+        "source": "clips/di_host_main.mp4",
+        "mode": "loop",
+        "start": 0.0
+      },
+      "visual_treatment": {
+        "crop": "tight_left",
+        "zoom": {"mode": "push_in", "rate": 0.12},
+        "speed": 1.0,
+        "mirror": false
+      },
+      "theme": "bluegreen",
+      "cards": [
+        {
+          "start": 0.4,
+          "end": 4.2,
+          "lines": [
+            "BEHIND THE MASK",
+            "Daily incident briefing — receipts first"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "stakes",
+      "timings": "audio/di_reel.timings.json",
+      "phrases": [2, 3],
+      "visual": {
+        "source": "clips/di_host_main.mp4",
+        "mode": "loop",
+        "start": 4.5
+      },
+      "visual_treatment": {
+        "crop": "tight_right",
+        "zoom": {"mode": "pull_out", "rate": 0.12},
+        "speed": 1.0,
+        "mirror": false
+      },
+      "theme": "amber",
+      "cards": [
+        {
+          "start": 0.4,
+          "end": 4.2,
+          "lines": [
+            "SIGNAL OVER SPECULATION",
+            "Tracking confirmed vendor incident logs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "method",
+      "timings": "audio/di_reel.timings.json",
+      "phrases": [4, 5],
+      "visual": {
+        "source": "clips/di_broll_studio.mp4",
+        "mode": "loop",
+        "start": 0.0
+      },
+      "visual_treatment": {
+        "crop": "tight_center",
+        "zoom": {"mode": "none"},
+        "speed": 1.15,
+        "mirror": false
+      },
+      "theme": "blue",
+      "cards": [
+        {
+          "start": 0.4,
+          "end": 4.2,
+          "lines": [
+            "VERIFIED TIMELINES",
+            "Filings, status pages, primary sources"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "contrast",
+      "timings": "audio/di_reel.timings.json",
+      "phrases": [6, 7],
+      "visual": {
+        "source": "clips/di_host_main.mp4",
+        "mode": "loop",
+        "start": 1.0
+      },
+      "visual_treatment": {
+        "crop": "tight_center",
+        "zoom": {"mode": "push_in", "rate": 0.10},
+        "speed": 1.0,
+        "mirror": true
+      },
+      "theme": "red",
+      "cards": [
+        {
+          "start": 0.4,
+          "end": 4.2,
+          "lines": [
+            "STATUS LABELED ON SCREEN",
+            "Confirmed vs. unconfirmed at a glance"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "invite",
+      "timings": "audio/di_reel.timings.json",
+      "phrases": [8, 9],
+      "visual": {
+        "source": "clips/di_broll_studio.mp4",
+        "mode": "stretch",
+        "start": 4.0
+      },
+      "visual_treatment": {
+        "crop": "full",
+        "zoom": {"mode": "pull_out", "rate": 0.10},
+        "speed": 0.85,
+        "mirror": false
+      },
+      "theme": "green",
+      "cards": [
+        {
+          "start": 0.5,
+          "end": 4.5,
+          "lines": [
+            "JOIN THE DAILY BRIEFING",
+            "Subscribe for verified updates"
+          ]
+        }
+      ]
+    }
+  ]
+}

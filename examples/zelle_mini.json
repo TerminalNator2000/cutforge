@@ -1,0 +1,93 @@
+{
+  "title": "Behind the Mask — Zelle Mini Episode",
+  "lane": "behind-the-mask",
+  "size_cap_mb": 98,
+  "gap_seconds": 0.6,
+  "crossfade": false,
+  "segments": [
+    {
+      "id": "hook",
+      "narration_audio": "audio/zelle_hook.wav",
+      "caption_text": "Zelle is down. Again. Thousands of bank customers opened their apps this morning expecting an instant transfer and hit a wall instead.",
+      "visual": {
+        "source": "clips/intro_loop.mp4",
+        "mode": "loop"
+      },
+      "theme": "bluegreen",
+      "cards": [
+        {
+          "start": 3,
+          "end": 15,
+          "lines": [
+            "ZELLE / EARLY WARNING SERVICES",
+            "Service disruption — cause UNCONFIRMED"
+          ]
+        },
+        {
+          "start": 18,
+          "end": 33,
+          "lines": [
+            "INSTANT TRANSFER RAIL",
+            "Operated jointly by seven major U.S. banks"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "facts",
+      "narration_audio": "audio/zelle_facts.wav",
+      "caption_text": "Early Warning Services acknowledged intermittent delays across participating banks, while customer reports spiked across multiple regions. What matters right now is separating confirmed status updates from speculation.",
+      "visual": {
+        "source": "clips/timeline_still.png",
+        "mode": "still"
+      },
+      "theme": "amber",
+      "cards": [
+        {
+          "start": 3,
+          "end": 15,
+          "lines": [
+            "STATUS UPDATE — DEVELOPING",
+            "Intermittent transfer delays reported by users"
+          ]
+        },
+        {
+          "start": 18,
+          "end": 33,
+          "lines": [
+            "UNCONFIRMED ROOT CAUSE",
+            "No official incident postmortem published yet"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "takeaway",
+      "narration_audio": "audio/zelle_takeaway.wav",
+      "caption_text": "Do not resend a pending transfer until your bank ledger settles. Duplicate sends during a rail delay can clear twice once the queue drains. Save confirmation numbers and verify directly inside your bank portal.",
+      "visual": {
+        "source": "clips/outro_clip.mp4",
+        "mode": "stretch"
+      },
+      "theme": "bluegreen",
+      "cards": [
+        {
+          "start": 3,
+          "end": 15,
+          "lines": [
+            "DO NOT DOUBLE-SEND",
+            "Pending transfers may settle once queues clear"
+          ]
+        },
+        {
+          "start": 18,
+          "end": 33,
+          "lines": [
+            "VERIFY IN BANK LEDGER",
+            "Keep screenshots and reference numbers"
+          ]
+        }
+      ]
+    }
+  ]
+}

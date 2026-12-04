@@ -1,0 +1,1102 @@
+"""Project schema, validation rules, themes, visual treatments, loop-guard config, and path layout."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .cutmap import TimingsFile, load_timings_file
+
+
+THEMES: dict[str, str] = {
+    "red": "#ff5a4e",
+    "bluegreen": "#37e0c8",
+    "amber": "#ffb020",
+    "blue": "#7db4ff",
+    "green": "#7dd87d",
+}
+
+VALID_VISUAL_MODES: tuple[str, ...] = ("loop", "stretch", "still")
+VALID_CROP_PRESETS: tuple[str, ...] = ("full", "tight_center", "tight_left", "tight_right")
+VALID_ZOOM_MODES: tuple[str, ...] = ("none", "push_in", "pull_out")
+
+DEFAULT_TTS_CMD = (
+    "/opt/hatch/bin/tts speak --voice {voice} --speed {speed} --text-stdin --output {out}"
+)
+DEFAULT_SIZE_CAP_MB = 98.0
+DEFAULT_GAP_SECONDS = 0.6
+DEFAULT_CROSSFADE_SECONDS = 0.25
+DEFAULT_WIDTH = 1280
+DEFAULT_HEIGHT = 720
+DEFAULT_FPS = 30
+DEFAULT_CARD_POS = (36, 36)
+DEFAULT_ZOOM_RATE = 0.12
+MIN_ZOOM_RATE = 0.0
+MAX_ZOOM_RATE = 0.5
+MIN_VISUAL_SPEED = 0.25
+MAX_VISUAL_SPEED = 4.0
+DEFAULT_LOOP_GUARD_WINDOW = 20.0
+DEFAULT_LOOP_GUARD_MAX_UNIQUE = 9.0
+
+
+@dataclass(frozen=True)
+class ValidationIssue:
+    level: str  # "error" or "warning"
+    location: str
+    message: str
+
+    def format(self) -> str:
+        tag = "ERROR" if self.level == "error" else "WARN"
+        return f"[{tag}] {self.location}: {self.message}"
+
+
+@dataclass(frozen=True)
+class VoiceSpec:
+    name: str
+    speed: int = 100
+
+
+@dataclass(frozen=True)
+class VisualSpec:
+    source: str
+    mode: str  # "loop", "stretch", "still"
+    start: float = 0.0
+
+    def resolve_path(self, base_dir: Path) -> Path:
+        p = Path(self.source)
+        return p if p.is_absolute() else (base_dir / p)
+
+
+@dataclass(frozen=True)
+class CropBox:
+    x: int
+    y: int
+    w: int
+    h: int
+
+    def to_cache_dict(self) -> dict[str, int]:
+        return {"x": self.x, "y": self.y, "w": self.w, "h": self.h}
+
+
+@dataclass(frozen=True)
+class ZoomSpec:
+    mode: str = "none"  # "none", "push_in", "pull_out"
+    rate: float = 0.0
+
+    def to_cache_dict(self) -> dict[str, Any]:
+        return {"mode": self.mode, "rate": round(self.rate, 6)}
+
+
+@dataclass(frozen=True)
+class VisualTreatmentSpec:
+    crop: str | CropBox = "full"
+    zoom: ZoomSpec = field(default_factory=ZoomSpec)
+    zoom_specified: bool = False
+    speed: float = 1.0
+    mirror: bool = False
+
+    def to_cache_dict(self) -> dict[str, Any]:
+        crop_val: Any = self.crop.to_cache_dict() if isinstance(self.crop, CropBox) else self.crop
+        return {
+            "crop": crop_val,
+            "zoom": self.zoom.to_cache_dict(),
+            "zoom_specified": self.zoom_specified,
+            "speed": round(self.speed, 6),
+            "mirror": self.mirror,
+        }
+
+    def summary(self) -> str:
+        if isinstance(self.crop, CropBox):
+            crop_str = f"{self.crop.x},{self.crop.y},{self.crop.w}x{self.crop.h}"
+        else:
+            crop_str = self.crop
+        if self.zoom.mode == "none":
+            zoom_str = "none"
+        else:
+            zoom_str = f"{self.zoom.mode}@{self.zoom.rate:.2f}"
+        return f"crop={crop_str} zoom={zoom_str} speed={self.speed:.2f} mirror={str(self.mirror).lower()}"
+
+
+@dataclass(frozen=True)
+class LoopGuardSpec:
+    enabled: bool = True
+    window_seconds: float = DEFAULT_LOOP_GUARD_WINDOW
+    max_unique_motion_seconds: float = DEFAULT_LOOP_GUARD_MAX_UNIQUE
+
+
+@dataclass(frozen=True)
+class TreatmentSpec:
+    pitch: float = 1.0
+    speed_pct: float = 100.0
+
+
+@dataclass(frozen=True)
+class CardSpec:
+    start: float
+    end: float
+    lines: tuple[str, ...]
+    x: int = DEFAULT_CARD_POS[0]
+    y: int = DEFAULT_CARD_POS[1]
+
+    def to_cache_dict(self) -> dict[str, Any]:
+        return {
+            "start": self.start,
+            "end": self.end,
+            "lines": list(self.lines),
+            "x": self.x,
+            "y": self.y,
+        }
+
+
+@dataclass(frozen=True)
+class SegmentSpec:
+    id: str
+    visual: VisualSpec
+    theme: str
+    narration_text: str | None = None
+    narration_audio: str | None = None
+    timings: str | None = None
+    phrases: tuple[int, int] | None = None
+    caption_text: str | None = None
+    phrase_caption_text: str | None = None
+    voice: VoiceSpec | None = None
+    treatment: TreatmentSpec | None = None
+    visual_treatment: VisualTreatmentSpec | None = None
+    cards: tuple[CardSpec, ...] = ()
+
+    def resolve_narration_audio(self, base_dir: Path) -> Path | None:
+        if not self.narration_audio:
+            return None
+        p = Path(self.narration_audio)
+        return p if p.is_absolute() else (base_dir / p)
+
+    def resolve_timings_path(self, base_dir: Path) -> Path | None:
+        if not self.timings:
+            return None
+        p = Path(self.timings)
+        return p if p.is_absolute() else (base_dir / p)
+
+    @property
+    def effective_caption_text(self) -> str | None:
+        if self.narration_text is not None:
+            return self.narration_text
+        if self.caption_text is not None:
+            return self.caption_text
+        return self.phrase_caption_text
+
+    @property
+    def visual_treatment_summary(self) -> str:
+        if self.visual_treatment is None:
+            return "none"
+        return self.visual_treatment.summary()
+
+
+@dataclass(frozen=True)
+class ProjectSpec:
+    project_path: Path
+    title: str
+    lane: str
+    size_cap_mb: float
+    gap_seconds: float
+    crossfade: bool
+    crossfade_seconds: float
+    tts_cmd: str
+    width: int
+    height: int
+    fps: int
+    segments: tuple[SegmentSpec, ...]
+    voice: VoiceSpec | None = None
+    loop_guard: LoopGuardSpec = field(default_factory=LoopGuardSpec)
+    timings_files: dict[Path, TimingsFile] = field(default_factory=dict, repr=False)
+    raw_data: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def base_dir(self) -> Path:
+        return self.project_path.parent
+
+
+@dataclass(frozen=True)
+class ProjectPaths:
+    base_dir: Path
+    cache_dir: Path
+    master_path: Path
+    web_path: Path
+    srt_path: Path
+    report_json_path: Path
+    report_txt_path: Path
+    frames_dir: Path
+
+
+def canonical_treatment_dict(
+    vt: VisualTreatmentSpec | None,
+    *,
+    visual_mode: str = "loop",
+) -> dict[str, Any]:
+    """Return a normalized dict representing effective visual treatment for equality/caching."""
+    if vt is None:
+        if visual_mode == "still":
+            return {
+                "crop": "full",
+                "zoom": {"mode": "push_in", "rate": 0.12},
+                "speed": 1.0,
+                "mirror": False,
+            }
+        return {
+            "crop": "full",
+            "zoom": {"mode": "none", "rate": 0.0},
+            "speed": 1.0,
+            "mirror": False,
+        }
+    crop_val: Any = vt.crop.to_cache_dict() if isinstance(vt.crop, CropBox) else vt.crop
+    if visual_mode == "still" and not vt.zoom_specified:
+        zoom_val = {"mode": "push_in", "rate": 0.12}
+    else:
+        zoom_val = vt.zoom.to_cache_dict()
+    return {
+        "crop": crop_val,
+        "zoom": zoom_val,
+        "speed": round(vt.speed, 6),
+        "mirror": vt.mirror,
+    }
+
+
+def resolve_crop_box(
+    crop: str | CropBox,
+    src_w: int,
+    src_h: int,
+    canvas_w: int,
+    canvas_h: int,
+) -> CropBox | None:
+    """Resolve a crop preset or custom box into concrete source pixel coordinates."""
+    if crop == "full":
+        return None
+    if isinstance(crop, CropBox):
+        return crop
+
+    ar = canvas_w / float(canvas_h)
+    box_w = src_w * 0.62
+    box_h = box_w / ar
+    if box_h > src_h:
+        box_h = float(src_h)
+        box_w = box_h * ar
+    if box_w > src_w:
+        box_w = float(src_w)
+        box_h = box_w / ar
+
+    w = max(2, int(round(box_w)))
+    h = max(2, int(round(box_h)))
+    if w > 2 and w % 2 == 1:
+        w -= 1
+    if h > 2 and h % 2 == 1:
+        h -= 1
+    w = min(src_w, w)
+    h = min(src_h, h)
+
+    if crop == "tight_left":
+        center_x = src_w * 0.30
+    elif crop == "tight_right":
+        center_x = src_w * 0.70
+    else:  # tight_center
+        center_x = src_w * 0.50
+
+    x = int(round(center_x - w / 2.0))
+    y = int(round((src_h - h) / 2.0))
+    x = max(0, min(src_w - w, x))
+    y = max(0, min(src_h - h, y))
+    return CropBox(x=x, y=y, w=w, h=h)
+
+
+def safe_filename(title: str) -> str:
+    """Convert an episode title into a clean, cross-platform filesystem stem."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(". ")
+    return cleaned or "episode"
+
+
+def get_project_paths(project_path: Path, title: str) -> ProjectPaths:
+    resolved = project_path.resolve()
+    base_dir = resolved.parent
+    if resolved.suffix.lower() == ".json":
+        cache_dir = resolved.with_suffix(".cache")
+    else:
+        cache_dir = Path(f"{resolved}.cache")
+    stem = safe_filename(title)
+    return ProjectPaths(
+        base_dir=base_dir,
+        cache_dir=cache_dir,
+        master_path=base_dir / f"{stem}.master.mp4",
+        web_path=base_dir / f"{stem}.web.mp4",
+        srt_path=base_dir / f"{stem}.srt",
+        report_json_path=base_dir / f"{stem}.report.json",
+        report_txt_path=base_dir / f"{stem}.report.txt",
+        frames_dir=base_dir / f"{stem}.frames",
+    )
+
+
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _parse_visual_treatment(
+    raw_vt: Any,
+    loc: str,
+    issues: list[ValidationIssue],
+) -> VisualTreatmentSpec | None:
+    if raw_vt is None:
+        return None
+    if not isinstance(raw_vt, dict):
+        issues.append(ValidationIssue("error", f"{loc}.visual_treatment", "'visual_treatment' must be an object."))
+        return None
+
+    # crop
+    crop_val: str | CropBox = "full"
+    if "crop" in raw_vt and raw_vt["crop"] is not None:
+        raw_crop = raw_vt["crop"]
+        if isinstance(raw_crop, str):
+            if raw_crop not in VALID_CROP_PRESETS:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.visual_treatment.crop",
+                        f"Unknown crop preset {raw_crop!r}; valid presets are: {', '.join(VALID_CROP_PRESETS)} "
+                        f"or a custom object {{\"x\", \"y\", \"w\", \"h\"}}.",
+                    )
+                )
+            else:
+                crop_val = raw_crop
+        elif isinstance(raw_crop, dict):
+            cx = raw_crop.get("x")
+            cy = raw_crop.get("y")
+            cw = raw_crop.get("w")
+            ch = raw_crop.get("h")
+            bad = False
+            for k, v in (("x", cx), ("y", cy), ("w", cw), ("h", ch)):
+                if not _is_number(v):
+                    issues.append(
+                        ValidationIssue("error", f"{loc}.visual_treatment.crop.{k}", f"Custom crop '{k}' must be numeric.")
+                    )
+                    bad = True
+            if not bad:
+                ix, iy, iw, ih = int(round(float(cx))), int(round(float(cy))), int(round(float(cw))), int(round(float(ch)))
+                if ix < 0 or iy < 0:
+                    issues.append(
+                        ValidationIssue("error", f"{loc}.visual_treatment.crop", "Custom crop 'x' and 'y' must be >= 0.")
+                    )
+                if iw <= 0 or ih <= 0:
+                    issues.append(
+                        ValidationIssue("error", f"{loc}.visual_treatment.crop", "Custom crop 'w' and 'h' must be > 0.")
+                    )
+                if ix >= 0 and iy >= 0 and iw > 0 and ih > 0:
+                    crop_val = CropBox(x=ix, y=iy, w=iw, h=ih)
+        else:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    f"{loc}.visual_treatment.crop",
+                    "'crop' must be a preset string or a {\"x\", \"y\", \"w\", \"h\"} object.",
+                )
+            )
+
+    # zoom
+    zoom_spec = ZoomSpec(mode="none", rate=0.0)
+    zoom_specified = False
+    if "zoom" in raw_vt and raw_vt["zoom"] is not None:
+        zoom_specified = True
+        raw_zoom = raw_vt["zoom"]
+        if not isinstance(raw_zoom, dict):
+            issues.append(ValidationIssue("error", f"{loc}.visual_treatment.zoom", "'zoom' must be an object."))
+        else:
+            z_mode = raw_zoom.get("mode", "none")
+            if not isinstance(z_mode, str) or z_mode not in VALID_ZOOM_MODES:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.visual_treatment.zoom.mode",
+                        f"Invalid zoom mode {z_mode!r}; valid modes are: {', '.join(VALID_ZOOM_MODES)}.",
+                    )
+                )
+                z_mode = "none"
+            if z_mode == "none":
+                raw_rate = raw_zoom.get("rate", 0.0)
+                if raw_rate is not None and (not _is_number(raw_rate) or float(raw_rate) < 0 or float(raw_rate) > MAX_ZOOM_RATE):
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual_treatment.zoom.rate",
+                            f"'zoom.rate' must be between 0 and {MAX_ZOOM_RATE}.",
+                        )
+                    )
+                zoom_spec = ZoomSpec(mode="none", rate=0.0)
+            else:
+                raw_rate = raw_zoom.get("rate", DEFAULT_ZOOM_RATE)
+                if not _is_number(raw_rate) or float(raw_rate) <= MIN_ZOOM_RATE or float(raw_rate) > MAX_ZOOM_RATE:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual_treatment.zoom.rate",
+                            f"'zoom.rate' must satisfy 0 < rate <= {MAX_ZOOM_RATE} (got {raw_rate!r}).",
+                        )
+                    )
+                    zoom_spec = ZoomSpec(mode=z_mode, rate=DEFAULT_ZOOM_RATE)
+                else:
+                    zoom_spec = ZoomSpec(mode=z_mode, rate=float(raw_rate))
+
+    # speed
+    speed_val = 1.0
+    if "speed" in raw_vt and raw_vt["speed"] is not None:
+        raw_speed = raw_vt["speed"]
+        if not _is_number(raw_speed) or float(raw_speed) < MIN_VISUAL_SPEED or float(raw_speed) > MAX_VISUAL_SPEED:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    f"{loc}.visual_treatment.speed",
+                    f"'speed' must be a number between {MIN_VISUAL_SPEED} and {MAX_VISUAL_SPEED} (got {raw_speed!r}).",
+                )
+            )
+        else:
+            speed_val = float(raw_speed)
+
+    # mirror
+    mirror_val = False
+    if "mirror" in raw_vt and raw_vt["mirror"] is not None:
+        raw_mirror = raw_vt["mirror"]
+        if not isinstance(raw_mirror, bool):
+            issues.append(
+                ValidationIssue("error", f"{loc}.visual_treatment.mirror", "'mirror' must be a boolean.")
+            )
+        else:
+            mirror_val = raw_mirror
+
+    return VisualTreatmentSpec(
+        crop=crop_val,
+        zoom=zoom_spec,
+        zoom_specified=zoom_specified,
+        speed=speed_val,
+        mirror=mirror_val,
+    )
+
+
+def _parse_voice_spec(
+    raw_voice: Any,
+    loc: str,
+    issues: list[ValidationIssue],
+) -> VoiceSpec | None:
+    """Parse a {"name": ..., "speed": ...} voice object; None when absent, error issues when malformed."""
+    if raw_voice is None:
+        return None
+    if not isinstance(raw_voice, dict):
+        issues.append(ValidationIssue("error", loc, "'voice' must be an object."))
+        return None
+    v_name = raw_voice.get("name", "")
+    v_speed = raw_voice.get("speed", 100)
+    if not isinstance(v_name, str) or not v_name.strip():
+        issues.append(ValidationIssue("error", f"{loc}.name", "'voice.name' must be a non-empty string."))
+    if not _is_number(v_speed) or float(v_speed) <= 0:
+        issues.append(ValidationIssue("error", f"{loc}.speed", "'voice.speed' must be a positive number."))
+        v_speed = 100
+    return VoiceSpec(name=str(v_name), speed=int(round(float(v_speed))))
+
+
+def _parse_loop_guard(raw_lg: Any, issues: list[ValidationIssue]) -> LoopGuardSpec:
+    if raw_lg is None:
+        return LoopGuardSpec()
+    if not isinstance(raw_lg, dict):
+        issues.append(ValidationIssue("error", "project.loop_guard", "'loop_guard' must be a JSON object."))
+        return LoopGuardSpec()
+
+    enabled = raw_lg.get("enabled", True)
+    if not isinstance(enabled, bool):
+        issues.append(ValidationIssue("error", "project.loop_guard.enabled", "'enabled' must be a boolean."))
+        enabled = True
+
+    window_seconds = raw_lg.get("window_seconds", DEFAULT_LOOP_GUARD_WINDOW)
+    if not _is_number(window_seconds) or float(window_seconds) <= 0:
+        issues.append(
+            ValidationIssue("error", "project.loop_guard.window_seconds", "'window_seconds' must be a positive number.")
+        )
+        window_seconds = DEFAULT_LOOP_GUARD_WINDOW
+    else:
+        window_seconds = float(window_seconds)
+
+    max_unique = raw_lg.get("max_unique_motion_seconds", DEFAULT_LOOP_GUARD_MAX_UNIQUE)
+    if not _is_number(max_unique) or float(max_unique) <= 0:
+        issues.append(
+            ValidationIssue(
+                "error",
+                "project.loop_guard.max_unique_motion_seconds",
+                "'max_unique_motion_seconds' must be a positive number.",
+            )
+        )
+        max_unique = DEFAULT_LOOP_GUARD_MAX_UNIQUE
+    else:
+        max_unique = float(max_unique)
+
+    return LoopGuardSpec(
+        enabled=enabled,
+        window_seconds=window_seconds,
+        max_unique_motion_seconds=max_unique,
+    )
+
+
+def load_project(
+    project_path: Path,
+    *,
+    tts_cmd_override: str | None = None,
+    gap_override: float | None = None,
+    crossfade_override: bool | None = None,
+) -> tuple[ProjectSpec | None, list[ValidationIssue]]:
+    """Load and validate a project JSON file, collecting ALL schema/file issues."""
+    issues: list[ValidationIssue] = []
+    resolved_path = project_path.resolve()
+
+    if not resolved_path.exists():
+        issues.append(ValidationIssue("error", "project", f"Project file not found: {resolved_path}"))
+        return None, issues
+
+    try:
+        raw = json.loads(resolved_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        issues.append(ValidationIssue("error", "project", f"Invalid JSON: {exc}"))
+        return None, issues
+
+    if not isinstance(raw, dict):
+        issues.append(ValidationIssue("error", "project", "Top-level JSON value must be an object."))
+        return None, issues
+
+    # Never accept a hand-typed duration anywhere in the project.
+    if "duration" in raw:
+        issues.append(
+            ValidationIssue(
+                "warning",
+                "project.duration",
+                "Ignoring forbidden hand-typed 'duration' field; durations are always probed from media.",
+            )
+        )
+
+    title = raw.get("title")
+    if not isinstance(title, str) or not title.strip():
+        issues.append(ValidationIssue("error", "project.title", "Missing or empty 'title' string."))
+        title = "untitled"
+
+    lane = raw.get("lane", "")
+    if not isinstance(lane, str):
+        issues.append(ValidationIssue("error", "project.lane", "'lane' must be a string."))
+        lane = ""
+
+    size_cap_mb = raw.get("size_cap_mb", DEFAULT_SIZE_CAP_MB)
+    if not _is_number(size_cap_mb) or float(size_cap_mb) <= 0:
+        issues.append(ValidationIssue("error", "project.size_cap_mb", "'size_cap_mb' must be a positive number."))
+        size_cap_mb = DEFAULT_SIZE_CAP_MB
+    else:
+        size_cap_mb = float(size_cap_mb)
+
+    gap_seconds = gap_override if gap_override is not None else raw.get("gap_seconds", DEFAULT_GAP_SECONDS)
+    if not _is_number(gap_seconds) or float(gap_seconds) < 0:
+        issues.append(ValidationIssue("error", "project.gap_seconds", "'gap_seconds' must be a non-negative number."))
+        gap_seconds = DEFAULT_GAP_SECONDS
+    else:
+        gap_seconds = float(gap_seconds)
+
+    crossfade_raw = crossfade_override if crossfade_override is not None else raw.get("crossfade", False)
+    if not isinstance(crossfade_raw, bool):
+        issues.append(ValidationIssue("error", "project.crossfade", "'crossfade' must be a boolean."))
+        crossfade = False
+    else:
+        crossfade = crossfade_raw
+
+    crossfade_seconds = raw.get("crossfade_seconds", DEFAULT_CROSSFADE_SECONDS)
+    if not _is_number(crossfade_seconds) or float(crossfade_seconds) <= 0:
+        issues.append(
+            ValidationIssue("error", "project.crossfade_seconds", "'crossfade_seconds' must be a positive number.")
+        )
+        crossfade_seconds = DEFAULT_CROSSFADE_SECONDS
+    else:
+        crossfade_seconds = float(crossfade_seconds)
+
+    loop_guard = _parse_loop_guard(raw.get("loop_guard"), issues)
+
+    tts_cmd = (
+        tts_cmd_override
+        or raw.get("tts_cmd")
+        or os.environ.get("CUTFORGE_TTS_CMD")
+        or DEFAULT_TTS_CMD
+    )
+    if not isinstance(tts_cmd, str) or not tts_cmd.strip():
+        issues.append(ValidationIssue("error", "project.tts_cmd", "'tts_cmd' must be a non-empty string."))
+        tts_cmd = DEFAULT_TTS_CMD
+
+    # Project-level voice (v1.2): segments without an explicit voice inherit this.
+    # Absent project voice keeps today's per-segment behaviour unchanged.
+    project_voice = _parse_voice_spec(raw.get("voice"), "project.voice", issues)
+
+    width = raw.get("width", DEFAULT_WIDTH)
+    height = raw.get("height", DEFAULT_HEIGHT)
+    fps = raw.get("fps", DEFAULT_FPS)
+    for field_name, val in (("width", width), ("height", height), ("fps", fps)):
+        if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+            issues.append(ValidationIssue("error", f"project.{field_name}", f"'{field_name}' must be a positive integer."))
+    width = width if isinstance(width, int) and not isinstance(width, bool) and width > 0 else DEFAULT_WIDTH
+    height = height if isinstance(height, int) and not isinstance(height, bool) and height > 0 else DEFAULT_HEIGHT
+    fps = fps if isinstance(fps, int) and not isinstance(fps, bool) and fps > 0 else DEFAULT_FPS
+
+    raw_segments = raw.get("segments")
+    if not isinstance(raw_segments, list) or len(raw_segments) == 0:
+        issues.append(ValidationIssue("error", "project.segments", "'segments' must be a non-empty array."))
+        raw_segments = []
+
+    base_dir = resolved_path.parent
+    seen_ids: set[str] = set()
+    parsed_segments: list[SegmentSpec] = []
+    timings_cache: dict[Path, TimingsFile | None] = {}
+    valid_timings_files: dict[Path, TimingsFile] = {}
+
+    for idx, seg_raw in enumerate(raw_segments):
+        loc = f"segments[{idx}]"
+        if not isinstance(seg_raw, dict):
+            issues.append(ValidationIssue("error", loc, "Segment must be a JSON object."))
+            continue
+
+        seg_id = seg_raw.get("id")
+        if not isinstance(seg_id, str) or not seg_id.strip():
+            issues.append(ValidationIssue("error", f"{loc}.id", "Segment 'id' must be a non-empty string."))
+            seg_id = f"seg_{idx}"
+        else:
+            seg_id = seg_id.strip()
+            if seg_id in seen_ids:
+                issues.append(ValidationIssue("error", f"segment '{seg_id}'", f"Duplicate segment id '{seg_id}'."))
+            seen_ids.add(seg_id)
+            loc = f"segment '{seg_id}'"
+
+        # Explicitly reject/ignore hand-typed duration on segments.
+        if "duration" in seg_raw:
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    f"{loc}.duration",
+                    "Ignoring forbidden hand-typed 'duration' field; segment duration is always probed from narration.",
+                )
+            )
+
+        # Narration: exactly one of narration_text, narration_audio, or timings+phrases
+        has_text = "narration_text" in seg_raw and seg_raw["narration_text"] is not None
+        has_audio = "narration_audio" in seg_raw and seg_raw["narration_audio"] is not None
+        has_timings = "timings" in seg_raw and seg_raw["timings"] is not None
+        has_phrases = "phrases" in seg_raw and seg_raw["phrases"] is not None
+        has_cutmap = has_timings or has_phrases
+
+        narration_text: str | None = None
+        narration_audio: str | None = None
+        timings_str: str | None = None
+        phrases_range: tuple[int, int] | None = None
+        phrase_caption_text: str | None = None
+
+        source_count = int(has_text) + int(has_audio) + int(has_cutmap)
+        if source_count > 1:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    loc,
+                    "Specify exactly one narration source: 'narration_text', 'narration_audio', or 'timings'+'phrases'.",
+                )
+            )
+        elif source_count == 0:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    loc,
+                    "Missing narration: specify 'narration_text', 'narration_audio', or 'timings'+'phrases'.",
+                )
+            )
+        elif has_text:
+            if not isinstance(seg_raw["narration_text"], str) or not seg_raw["narration_text"].strip():
+                issues.append(ValidationIssue("error", f"{loc}.narration_text", "'narration_text' must be a non-empty string."))
+            else:
+                narration_text = seg_raw["narration_text"]
+        elif has_audio:
+            if not isinstance(seg_raw["narration_audio"], str) or not seg_raw["narration_audio"].strip():
+                issues.append(ValidationIssue("error", f"{loc}.narration_audio", "'narration_audio' must be a non-empty path string."))
+            else:
+                narration_audio = seg_raw["narration_audio"]
+                audio_path = Path(narration_audio)
+                if not audio_path.is_absolute():
+                    audio_path = base_dir / audio_path
+                if not audio_path.exists():
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.narration_audio",
+                            f"Narration audio file not found: {narration_audio} (resolved: {audio_path})",
+                        )
+                    )
+        elif has_cutmap:
+            if not has_timings or not has_phrases:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        loc,
+                        "Cut-map narration requires both 'timings' and 'phrases' ([first, last]).",
+                    )
+                )
+            else:
+                raw_t = seg_raw["timings"]
+                if not isinstance(raw_t, str) or not raw_t.strip():
+                    issues.append(ValidationIssue("error", f"{loc}.timings", "'timings' must be a non-empty path string."))
+                else:
+                    timings_str = raw_t.strip()
+                    t_path = Path(timings_str)
+                    if not t_path.is_absolute():
+                        t_path = base_dir / t_path
+                    t_resolved = t_path.resolve()
+                    if t_resolved not in timings_cache:
+                        tf, tf_issues = load_timings_file(t_resolved)
+                        timings_cache[t_resolved] = tf
+                        if tf is not None:
+                            valid_timings_files[t_resolved] = tf
+                        for lvl, t_loc, t_msg in tf_issues:
+                            issues.append(ValidationIssue(lvl, t_loc, t_msg))
+                    tf = timings_cache[t_resolved]
+
+                    raw_p = seg_raw["phrases"]
+                    if (
+                        not isinstance(raw_p, list)
+                        or len(raw_p) != 2
+                        or not all(isinstance(v, int) and not isinstance(v, bool) for v in raw_p)
+                    ):
+                        issues.append(
+                            ValidationIssue(
+                                "error",
+                                f"{loc}.phrases",
+                                "'phrases' must be a two-integer array [first, last] (inclusive indices).",
+                            )
+                        )
+                    else:
+                        first_idx, last_idx = raw_p[0], raw_p[1]
+                        if first_idx < 0 or last_idx < first_idx:
+                            issues.append(
+                                ValidationIssue(
+                                    "error",
+                                    f"{loc}.phrases",
+                                    f"Invalid phrase range [{first_idx}, {last_idx}]; require 0 <= first <= last.",
+                                )
+                            )
+                        elif tf is not None:
+                            if last_idx >= len(tf.phrases):
+                                issues.append(
+                                    ValidationIssue(
+                                        "error",
+                                        f"{loc}.phrases",
+                                        f"Phrase index range [{first_idx}, {last_idx}] out of range for "
+                                        f"'{timings_str}' (has {len(tf.phrases)} phrase(s), valid indices 0..{len(tf.phrases) - 1}).",
+                                    )
+                                )
+                            else:
+                                phrases_range = (first_idx, last_idx)
+                                phrase_caption_text = tf.joined_text(first_idx, last_idx)
+
+        # caption_text validation (GitHub issue #2)
+        caption_text: str | None = None
+        warned_empty_caption = False
+        if "caption_text" in seg_raw and seg_raw["caption_text"] is not None:
+            raw_cap = seg_raw["caption_text"]
+            if not isinstance(raw_cap, str):
+                issues.append(ValidationIssue("error", f"{loc}.caption_text", "'caption_text' must be a string."))
+            elif not raw_cap.strip():
+                warned_empty_caption = True
+                issues.append(
+                    ValidationIssue(
+                        "warning",
+                        f"{loc}.caption_text",
+                        "empty, segment will produce no caption cues.",
+                    )
+                )
+            else:
+                caption_text = raw_cap
+                if has_text:
+                    issues.append(
+                        ValidationIssue(
+                            "warning",
+                            f"{loc}.caption_text",
+                            "'caption_text' provided alongside 'narration_text'; 'narration_text' will be used for captioning.",
+                        )
+                    )
+
+        # Warn when pre-recorded narration (or cut-map without phrase text) has no caption text
+        if has_audio and caption_text is None and not warned_empty_caption:
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    loc,
+                    "pre-recorded narration without caption_text — no caption cues will be generated for this segment.",
+                )
+            )
+        elif has_cutmap and phrases_range is not None and caption_text is None and phrase_caption_text is None and not warned_empty_caption:
+            issues.append(
+                ValidationIssue(
+                    "warning",
+                    loc,
+                    "pre-recorded narration without caption_text — no caption cues will be generated for this segment.",
+                )
+            )
+
+        # Voice: explicit segment voice wins; otherwise inherit the project voice;
+        # with no project voice, narration_text falls back to the historic "default" voice.
+        voice_spec: VoiceSpec | None = None
+        raw_voice = seg_raw.get("voice")
+        if raw_voice is not None:
+            voice_spec = _parse_voice_spec(raw_voice, f"{loc}.voice", issues)
+        elif has_text:
+            voice_spec = project_voice if project_voice is not None else VoiceSpec(name="default", speed=100)
+
+        # Visual
+        raw_visual = seg_raw.get("visual")
+        visual_source = ""
+        visual_mode = "loop"
+        visual_start = 0.0
+        if not isinstance(raw_visual, dict):
+            issues.append(ValidationIssue("error", f"{loc}.visual", "Missing or invalid 'visual' object."))
+        else:
+            if "duration" in raw_visual:
+                issues.append(
+                    ValidationIssue(
+                        "warning",
+                        f"{loc}.visual.duration",
+                        "Ignoring forbidden hand-typed 'duration' field on visual.",
+                    )
+                )
+            v_src = raw_visual.get("source")
+            if not isinstance(v_src, str) or not v_src.strip():
+                issues.append(ValidationIssue("error", f"{loc}.visual.source", "Missing or empty 'visual.source'."))
+            else:
+                visual_source = v_src
+                v_path = Path(visual_source)
+                if not v_path.is_absolute():
+                    v_path = base_dir / v_path
+                if not v_path.exists():
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.source",
+                            f"Visual source file not found: {visual_source} (resolved: {v_path})",
+                        )
+                    )
+            v_mode = raw_visual.get("mode")
+            if not isinstance(v_mode, str) or v_mode not in VALID_VISUAL_MODES:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.visual.mode",
+                        f"Invalid visual mode {v_mode!r}; expected one of: {', '.join(VALID_VISUAL_MODES)}.",
+                    )
+                )
+            else:
+                visual_mode = v_mode
+
+            if "start" in raw_visual and raw_visual["start"] is not None:
+                v_start = raw_visual["start"]
+                if not _is_number(v_start) or float(v_start) < 0:
+                    issues.append(
+                        ValidationIssue("error", f"{loc}.visual.start", "'visual.start' must be a number >= 0.")
+                    )
+                else:
+                    visual_start = float(v_start)
+
+        # Visual treatment
+        visual_treatment = _parse_visual_treatment(seg_raw.get("visual_treatment"), loc, issues)
+
+        # Theme
+        theme = seg_raw.get("theme")
+        if not isinstance(theme, str) or theme not in THEMES:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    f"{loc}.theme",
+                    f"Unknown theme {theme!r}; valid themes are: {', '.join(THEMES.keys())}.",
+                )
+            )
+            theme_val = str(theme) if theme is not None else ""
+        else:
+            theme_val = theme
+
+        # Audio Treatment
+        treatment_spec: TreatmentSpec | None = None
+        raw_treatment = seg_raw.get("treatment")
+        if raw_treatment is not None:
+            if not isinstance(raw_treatment, dict):
+                issues.append(ValidationIssue("error", f"{loc}.treatment", "'treatment' must be an object."))
+            else:
+                pitch = raw_treatment.get("pitch", 1.0)
+                speed_pct = raw_treatment.get("speed_pct", 100.0)
+                if not _is_number(pitch) or float(pitch) <= 0:
+                    issues.append(ValidationIssue("error", f"{loc}.treatment.pitch", "'pitch' must be > 0."))
+                    pitch = 1.0
+                if not _is_number(speed_pct) or float(speed_pct) <= 0:
+                    issues.append(ValidationIssue("error", f"{loc}.treatment.speed_pct", "'speed_pct' must be > 0."))
+                    speed_pct = 100.0
+                treatment_spec = TreatmentSpec(pitch=float(pitch), speed_pct=float(speed_pct))
+
+        # Cards
+        parsed_cards: list[CardSpec] = []
+        raw_cards = seg_raw.get("cards", [])
+        if raw_cards is None:
+            raw_cards = []
+        if not isinstance(raw_cards, list):
+            issues.append(ValidationIssue("error", f"{loc}.cards", "'cards' must be an array."))
+            raw_cards = []
+
+        for c_idx, c_raw in enumerate(raw_cards):
+            c_loc = f"{loc}.cards[{c_idx}]"
+            if not isinstance(c_raw, dict):
+                issues.append(ValidationIssue("error", c_loc, "Card must be an object."))
+                continue
+            start = c_raw.get("start")
+            end = c_raw.get("end")
+            lines = c_raw.get("lines")
+            if not _is_number(start) or float(start) < 0:
+                issues.append(ValidationIssue("error", f"{c_loc}.start", "'start' must be a number >= 0."))
+                start = 0.0
+            if not _is_number(end) or float(end) <= float(start):
+                issues.append(ValidationIssue("error", f"{c_loc}.end", "'end' must be a number greater than 'start'."))
+                end = float(start) + 1.0
+            if (
+                not isinstance(lines, list)
+                or len(lines) == 0
+                or not all(isinstance(ln, str) and ln.strip() for ln in lines)
+            ):
+                issues.append(ValidationIssue("error", f"{c_loc}.lines", "'lines' must be a non-empty array of non-empty strings."))
+                lines = ["(invalid)"]
+
+            # Position override: supports pos: [x, y] or x/y keys
+            cx, cy = DEFAULT_CARD_POS
+            if "pos" in c_raw and c_raw["pos"] is not None:
+                pos = c_raw["pos"]
+                if (
+                    isinstance(pos, list)
+                    and len(pos) == 2
+                    and _is_number(pos[0])
+                    and _is_number(pos[1])
+                ):
+                    cx, cy = int(pos[0]), int(pos[1])
+                else:
+                    issues.append(ValidationIssue("error", f"{c_loc}.pos", "'pos' must be [x, y] numeric pair."))
+            if "x" in c_raw and c_raw["x"] is not None:
+                if _is_number(c_raw["x"]):
+                    cx = int(c_raw["x"])
+                else:
+                    issues.append(ValidationIssue("error", f"{c_loc}.x", "'x' must be numeric."))
+            if "y" in c_raw and c_raw["y"] is not None:
+                if _is_number(c_raw["y"]):
+                    cy = int(c_raw["y"])
+                else:
+                    issues.append(ValidationIssue("error", f"{c_loc}.y", "'y' must be numeric."))
+
+            parsed_cards.append(
+                CardSpec(
+                    start=float(start),
+                    end=float(end),
+                    lines=tuple(lines),
+                    x=cx,
+                    y=cy,
+                )
+            )
+
+        # Warn on overlapping card windows within the same segment
+        sorted_cards = sorted(enumerate(parsed_cards), key=lambda pair: (pair[1].start, pair[1].end))
+        for prev_pair, curr_pair in zip(sorted_cards, sorted_cards[1:]):
+            p_idx, prev_c = prev_pair
+            c_idx, curr_c = curr_pair
+            if curr_c.start < prev_c.end:
+                issues.append(
+                    ValidationIssue(
+                        "warning",
+                        f"{loc}.cards",
+                        f"Card[{p_idx}] ({prev_c.start:.2f}-{prev_c.end:.2f}s) overlaps "
+                        f"Card[{c_idx}] ({curr_c.start:.2f}-{curr_c.end:.2f}s).",
+                    )
+                )
+
+        parsed_segments.append(
+            SegmentSpec(
+                id=seg_id,
+                visual=VisualSpec(source=visual_source, mode=visual_mode, start=visual_start),
+                theme=theme_val,
+                narration_text=narration_text,
+                narration_audio=narration_audio,
+                timings=timings_str,
+                phrases=phrases_range,
+                caption_text=caption_text,
+                phrase_caption_text=phrase_caption_text,
+                voice=voice_spec,
+                treatment=treatment_spec,
+                visual_treatment=visual_treatment,
+                cards=tuple(parsed_cards),
+            )
+        )
+
+    # Project-level voice consistency (v1.2): warn — never silently — when one
+    # project mixes narration voices across its TTS segments, or mixes narration
+    # sources, so a voice or pacing drift is visible at `check` time.
+    tts_voices: dict[str, VoiceSpec] = {}
+    source_kinds: dict[str, list[str]] = {}
+    for seg in parsed_segments:
+        if seg.narration_text is not None:
+            kind = "narration_text"
+        elif seg.narration_audio is not None:
+            kind = "narration_audio"
+        else:
+            kind = "timings"
+        source_kinds.setdefault(kind, []).append(seg.id)
+        if seg.narration_text is not None and seg.voice is not None:
+            tts_voices[seg.id] = seg.voice
+    distinct_voices = {(v.name, v.speed) for v in tts_voices.values()}
+    if len(distinct_voices) > 1:
+        by_voice: dict[tuple[str, int], list[str]] = {}
+        for sid, v in tts_voices.items():
+            by_voice.setdefault((v.name, v.speed), []).append(sid)
+        parts = "; ".join(
+            f"{name}@{speed}: {', '.join(sorted(ids))}"
+            for (name, speed), ids in sorted(by_voice.items())
+        )
+        issues.append(
+            ValidationIssue(
+                "warning",
+                "project.voice",
+                f"Segments mix narration voices — {parts}. "
+                "Set one project-level 'voice' so narration stays consistent across segments.",
+            )
+        )
+    if len(source_kinds) > 1:
+        parts = "; ".join(
+            f"{kind}: {', '.join(ids)}" for kind, ids in sorted(source_kinds.items())
+        )
+        issues.append(
+            ValidationIssue(
+                "warning",
+                "project",
+                f"Segments mix narration sources — {parts}. "
+                "One narration source per project keeps voice and pacing consistent.",
+            )
+        )
+
+    spec = ProjectSpec(
+        project_path=resolved_path,
+        title=title,
+        lane=lane,
+        size_cap_mb=size_cap_mb,
+        gap_seconds=gap_seconds,
+        crossfade=crossfade,
+        crossfade_seconds=crossfade_seconds,
+        tts_cmd=tts_cmd,
+        width=width,
+        height=height,
+        fps=fps,
+        segments=tuple(parsed_segments),
+        voice=project_voice,
+        loop_guard=loop_guard,
+        timings_files=valid_timings_files,
+        raw_data=raw,
+    )
+    return spec, issues

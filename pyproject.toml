@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cutforge"
+version = "1.2.0"
+description = "Local, CLI-first, deterministic video assembly studio with restart-safe caching."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["Pillow"]
+
+[project.scripts]
+cutforge = "cutforge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cutforge*"]

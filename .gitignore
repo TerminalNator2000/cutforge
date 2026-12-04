@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# CutForge build artifacts & caches
+*.cache/
+*.frames/
+*.master.mp4
+*.web.mp4
+*.tmp
+*.tmp.*
+*.report.json
+*.report.txt
+*.srt
+examples/clips/
+examples/audio/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
