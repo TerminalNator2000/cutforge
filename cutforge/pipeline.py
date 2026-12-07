@@ -6,13 +6,14 @@ import json
 import math
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
 
 from . import __version__
 from .cache import compute_segment_cache_key, sha256_file, sha256_json
 from .captions import CaptionSegmentInput, write_srt_with_counts
+from .capture import load_capture_provenance
 from .cards import FontNotFoundError, ResolvedFonts, render_card_png, resolve_fonts
 from .cutmap import TIMINGS_DURATION_EPSILON
 from .media import (
@@ -35,16 +36,22 @@ from .narration import (
 )
 from .report import BuildReport, SegmentReportEntry, utc_now_iso, write_build_report
 from .schema import (
+    CompositeSpec,
     CropBox,
     ProjectPaths,
     ProjectSpec,
+    SOLID_BACKDROP_NOTE,
     SegmentSpec,
     ValidationIssue,
+    VisualSpec,
     ZoomSpec,
     canonical_treatment_dict,
+    check_image_has_alpha,
     get_project_paths,
+    is_box_off_frame,
     load_project,
     resolve_crop_box,
+    resolve_presenter_placement,
 )
 
 
@@ -59,15 +66,18 @@ class BuildError(RuntimeError):
     """Raised when check, plan, or build fails."""
 
 
-def _voice_label(spec: SegmentSpec) -> str:
-    """Report label for a segment's effective narration voice.
-
-    TTS segments show "name@speed" (project-level voice or explicit override);
-    pre-recorded / cut-map segments carry no TTS voice.
-    """
-    if spec.narration_text is not None and spec.voice is not None:
-        return f"{spec.voice.name}@{spec.voice.speed}"
-    return "pre-recorded"
+@dataclass(frozen=True)
+class PlannedCompositeLayers:
+    background_path: Path
+    background_info: MediaInfo
+    background_hash: str
+    presenter_path: Path
+    presenter_info: MediaInfo
+    presenter_hash: str
+    foreground_path: Path | None
+    foreground_info: MediaInfo | None
+    foreground_hash: str | None
+    placement_box: tuple[int, int, int, int]  # (px, py, pw, ph)
 
 
 @dataclass(frozen=True)
@@ -80,6 +90,7 @@ class PlannedSegment:
     offset_seconds: float
     cache_key: str
     cached_render_path: Path
+    composite_layers: PlannedCompositeLayers | None = None
 
     @property
     def duration(self) -> float:
@@ -198,6 +209,169 @@ def _validate_visual_probed(
     return issues
 
 
+def _validate_composite_probed(
+    seg: SegmentSpec,
+    project: ProjectSpec,
+    visual_info_cache: dict[Path, MediaInfo],
+) -> tuple[
+    list[ValidationIssue],
+    Path | None,
+    MediaInfo | None,
+    Path | None,
+    MediaInfo | None,
+    Path | None,
+    MediaInfo | None,
+    tuple[int, int, int, int] | None,
+]:
+    """Probe and validate all composite layers (background, presenter, optional foreground) and placement."""
+    issues: list[ValidationIssue] = []
+    loc = f"segment '{seg.id}'"
+    comp = seg.visual.composite
+    if comp is None:
+        issues.append(
+            ValidationIssue("error", f"{loc}.visual.composite", "Missing composite specification.")
+        )
+        return issues, None, None, None, None, None, None, None
+
+    bg_path: Path | None = None
+    bg_info: MediaInfo | None = None
+    if comp.background:
+        cand = comp.resolve_background(project.base_dir).resolve()
+        if cand.is_file():
+            bg_path = cand
+            try:
+                bg_info = visual_info_cache.get(cand)
+                if bg_info is None:
+                    bg_info = probe_media(cand)
+                    visual_info_cache[cand] = bg_info
+                if not bg_info.has_video:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.background",
+                            f"Composite background has no video stream: {cand}",
+                        )
+                    )
+            except FFmpegError as exc:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.visual.composite.background",
+                        f"Cannot probe composite background '{comp.background}': {exc}",
+                    )
+                )
+
+    pres_path: Path | None = None
+    pres_info: MediaInfo | None = None
+    placement_box: tuple[int, int, int, int] | None = None
+    if comp.presenter:
+        cand = comp.resolve_presenter(project.base_dir).resolve()
+        if cand.is_file():
+            pres_path = cand
+            try:
+                pres_info = visual_info_cache.get(cand)
+                if pres_info is None:
+                    pres_info = probe_media(cand)
+                    visual_info_cache[cand] = pres_info
+                if not pres_info.has_video:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.presenter",
+                            f"Composite presenter has no video stream: {cand}. {SOLID_BACKDROP_NOTE}",
+                        )
+                    )
+                elif pres_info.is_image:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.presenter",
+                            f"Composite presenter '{comp.presenter}' is a still image, expected a video take. "
+                            f"{SOLID_BACKDROP_NOTE}",
+                        )
+                    )
+                else:
+                    px, py, pw, ph = resolve_presenter_placement(
+                        comp.placement,
+                        canvas_w=project.width,
+                        canvas_h=project.height,
+                        presenter_w=pres_info.width or project.width,
+                        presenter_h=pres_info.height or project.height,
+                    )
+                    placement_box = (px, py, pw, ph)
+                    if is_box_off_frame(px, py, pw, ph, project.width, project.height):
+                        issues.append(
+                            ValidationIssue(
+                                "error",
+                                f"{loc}.visual.composite.placement",
+                                f"Placement ({comp.placement.anchor}, x={px}, y={py}, size={pw}x{ph}) "
+                                f"places presenter completely off-frame for canvas {project.width}x{project.height}.",
+                            )
+                        )
+            except FFmpegError as exc:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.visual.composite.presenter",
+                        f"Cannot probe composite presenter '{comp.presenter}': {exc}",
+                    )
+                )
+
+    fg_path: Path | None = None
+    fg_info: MediaInfo | None = None
+    if comp.foreground:
+        cand_fg = comp.resolve_foreground(project.base_dir)
+        if cand_fg is not None:
+            cand = cand_fg.resolve()
+            if cand.is_file():
+                fg_path = cand
+                has_alpha, alpha_err = check_image_has_alpha(cand)
+                if not has_alpha and alpha_err:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.foreground",
+                            alpha_err,
+                        )
+                    )
+                try:
+                    fg_info = visual_info_cache.get(cand)
+                    if fg_info is None:
+                        fg_info = probe_media(cand)
+                        visual_info_cache[cand] = fg_info
+                    if not fg_info.has_video:
+                        issues.append(
+                            ValidationIssue(
+                                "error",
+                                f"{loc}.visual.composite.foreground",
+                                f"Composite foreground has no image/video stream: {cand}",
+                            )
+                        )
+                except FFmpegError as exc:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.foreground",
+                            f"Cannot probe composite foreground '{comp.foreground}': {exc}",
+                        )
+                    )
+
+    # Custom crop box on a composite segment operates on the canvas-sized composite render
+    if seg.visual_treatment is not None and isinstance(seg.visual_treatment.crop, CropBox):
+        box = seg.visual_treatment.crop
+        if box.x + box.w > project.width or box.y + box.h > project.height:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    f"{loc}.visual_treatment.crop",
+                    f"Custom crop ({box.x},{box.y},{box.w}x{box.h}) exceeds composite canvas dimensions "
+                    f"({project.width}x{project.height}).",
+                )
+            )
+
+    return issues, bg_path, bg_info, pres_path, pres_info, fg_path, fg_info, placement_box
+
+
 def _intervals_overlap(
     ints_a: Sequence[tuple[float, float]],
     ints_b: Sequence[tuple[float, float]],
@@ -257,9 +431,15 @@ def loop_guard_issues(
         else:
             cursor += dur
 
-        if not seg.visual.source:
-            continue
-        v_path = seg.visual.resolve_path(project.base_dir).resolve()
+        is_composite = seg.visual.kind == "composite" and seg.visual.composite is not None
+        if is_composite and seg.visual.composite is not None:
+            if not seg.visual.composite.presenter:
+                continue
+            v_path = seg.visual.composite.resolve_presenter(project.base_dir).resolve()
+        else:
+            if not seg.visual.source:
+                continue
+            v_path = seg.visual.resolve_path(project.base_dir).resolve()
         if not v_path.exists():
             continue
 
@@ -278,11 +458,13 @@ def loop_guard_issues(
 
         vt = seg.visual_treatment
         speed = vt.speed if vt is not None else 1.0
-        start = seg.visual.start
-        mode = seg.visual.mode
+        start = 0.0 if is_composite else seg.visual.start
+        mode = "stretch" if is_composite else seg.visual.mode
         src_dur = v_info.duration
         span = dur * speed
         canon = canonical_treatment_dict(vt, visual_mode=mode)
+        if is_composite and seg.visual.composite is not None:
+            canon = {**canon, "composite": seg.visual.composite.to_report_dict()}
 
         # Compute consumed source interval(s) for Detector A
         if mode == "still" or v_info.is_image:
@@ -386,7 +568,6 @@ def loop_guard_issues(
 
     return issues
 
-
 def check_project(
     project_path: Path,
     *,
@@ -429,7 +610,10 @@ def check_project(
         loc = f"segment '{seg.id}'"
 
         # Visual media probe (if file exists)
-        if seg.visual.source:
+        if seg.visual.kind == "composite":
+            comp_issues, *_ = _validate_composite_probed(seg, project, visual_info_cache)
+            issues.extend(comp_issues)
+        elif seg.visual.source:
             v_path = seg.visual.resolve_path(project.base_dir).resolve()
             if v_path.exists():
                 try:
@@ -580,20 +764,83 @@ def plan_project(
 
     cursor = 0.0
     for idx, seg in enumerate(project.segments):
-        v_path = seg.visual.resolve_path(project.base_dir).resolve()
-        if v_path not in visual_info_cache:
-            visual_info_cache[v_path] = probe_media(v_path)
-        v_info = visual_info_cache[v_path]
+        comp_layers: PlannedCompositeLayers | None = None
+        composite_cache_payload: dict[str, Any] | None = None
 
-        vis_issues = _validate_visual_probed(seg, v_info, v_path)
-        if vis_issues:
-            post_probe_errors.extend(vis_issues)
-            if not v_info.has_video:
+        if seg.visual.kind == "composite":
+            (
+                comp_issues,
+                bg_path,
+                bg_info,
+                pres_path,
+                pres_info,
+                fg_path,
+                fg_info,
+                placement_box,
+            ) = _validate_composite_probed(seg, project, visual_info_cache)
+            if comp_issues:
+                post_probe_errors.extend(comp_issues)
+            if (
+                bg_path is None
+                or bg_info is None
+                or not bg_info.has_video
+                or pres_path is None
+                or pres_info is None
+                or not pres_info.has_video
+                or placement_box is None
+                or seg.visual.composite is None
+            ):
                 continue
 
-        if v_path not in visual_hash_cache:
-            visual_hash_cache[v_path] = sha256_file(v_path)
-        v_hash = visual_hash_cache[v_path]
+            if bg_path not in visual_hash_cache:
+                visual_hash_cache[bg_path] = sha256_file(bg_path)
+            if pres_path not in visual_hash_cache:
+                visual_hash_cache[pres_path] = sha256_file(pres_path)
+            fg_hash: str | None = None
+            if fg_path is not None:
+                if fg_path not in visual_hash_cache:
+                    visual_hash_cache[fg_path] = sha256_file(fg_path)
+                fg_hash = visual_hash_cache[fg_path]
+
+            comp_spec = seg.visual.composite
+            comp_layers = PlannedCompositeLayers(
+                background_path=bg_path,
+                background_info=bg_info,
+                background_hash=visual_hash_cache[bg_path],
+                presenter_path=pres_path,
+                presenter_info=pres_info,
+                presenter_hash=visual_hash_cache[pres_path],
+                foreground_path=fg_path,
+                foreground_info=fg_info,
+                foreground_hash=fg_hash,
+                placement_box=placement_box,
+            )
+            composite_cache_payload = {
+                "background_hash": comp_layers.background_hash,
+                "background_mode": comp_spec.background_mode,
+                "presenter_hash": comp_layers.presenter_hash,
+                "foreground_hash": comp_layers.foreground_hash,
+                "key": comp_spec.key.to_cache_dict(),
+                "placement": comp_spec.placement.to_cache_dict(),
+            }
+            v_path = pres_path
+            v_info = pres_info
+            v_hash = comp_layers.presenter_hash
+        else:
+            v_path = seg.visual.resolve_path(project.base_dir).resolve()
+            if v_path not in visual_info_cache:
+                visual_info_cache[v_path] = probe_media(v_path)
+            v_info = visual_info_cache[v_path]
+
+            vis_issues = _validate_visual_probed(seg, v_info, v_path)
+            if vis_issues:
+                post_probe_errors.extend(vis_issues)
+                if not v_info.has_video:
+                    continue
+
+            if v_path not in visual_hash_cache:
+                visual_hash_cache[v_path] = sha256_file(v_path)
+            v_hash = visual_hash_cache[v_path]
 
         narration = prepare_segment_narration(project, seg, paths.cache_dir)
         dur = narration.probed_duration
@@ -629,6 +876,7 @@ def plan_project(
             fps=project.fps,
             visual_start=seg.visual.start,
             visual_treatment=seg.visual_treatment,
+            composite=composite_cache_payload,
             tool_version=__version__,
         )
         cached_render_path = segments_cache_dir / f"{seg.id}_{cache_key}.mp4"
@@ -643,6 +891,7 @@ def plan_project(
                 offset_seconds=cursor,
                 cache_key=cache_key,
                 cached_render_path=cached_render_path,
+                composite_layers=comp_layers,
             )
         )
 
@@ -940,6 +1189,187 @@ def _build_visual_filter_chain(
     raise BuildError(f"Unsupported visual mode: {mode!r}")
 
 
+def _build_composite_filter_chain(
+    plan: EpisodePlan,
+    seg: PlannedSegment,
+) -> tuple[list[str], list[str], str, int]:
+    """Build ffmpeg input args and filtergraph for a 3-layer composite segment.
+
+    Stack back-to-front:
+      [0:v] background (looping/trimmed video or held still image)
+      [1:v] presenter  (chromakey + optional despill + scaled + placed)
+      [2:v] foreground (optional RGBA image plate scaled to canvas)
+
+    Returns (input_args, filter_parts, output_label, next_input_index).
+    """
+    comp = seg.spec.visual.composite
+    layers = seg.composite_layers
+    if comp is None or layers is None:
+        raise BuildError(f"Segment '{seg.spec.id}' is marked composite but missing composite layers.")
+
+    p = plan.project
+    W, H, FPS = p.width, p.height, p.fps
+    dur = seg.duration
+
+    in_args: list[str] = []
+    filter_parts: list[str] = []
+
+    # Input 0: background plate
+    if layers.background_info.is_image or comp.background_mode == "still":
+        in_args.extend(["-loop", "1", "-framerate", str(FPS), "-i", str(layers.background_path)])
+        bg_chain = (
+            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+            f"crop={W}:{H},setsar=1,fps={FPS},trim=duration={dur:.6f},setpts=PTS-STARTPTS,format=rgba[bg]"
+        )
+    elif comp.background_mode == "stretch":
+        in_args.extend(["-i", str(layers.background_path)])
+        bg_dur = layers.background_info.duration or 0.0
+        bg_steps = [
+            f"scale={W}:{H}:force_original_aspect_ratio=increase",
+            f"crop={W}:{H}",
+            "setsar=1",
+            f"fps={FPS}",
+        ]
+        if bg_dur < dur + 0.5:
+            extra = max(0.5, dur - bg_dur + 1.0)
+            bg_steps.append(f"tpad=stop_mode=clone:stop_duration={extra:.3f}")
+        bg_steps.extend([f"trim=duration={dur:.6f}", "setpts=PTS-STARTPTS", "format=rgba"])
+        bg_chain = f"[0:v]{','.join(bg_steps)}[bg]"
+    else:
+        # "loop" (default): shorter videos loop cleanly, longer videos trim cleanly
+        in_args.extend(["-stream_loop", "-1", "-i", str(layers.background_path)])
+        bg_chain = (
+            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,"
+            f"crop={W}:{H},setsar=1,fps={FPS},trim=duration={dur:.6f},setpts=PTS-STARTPTS,format=rgba[bg]"
+        )
+    filter_parts.append(bg_chain)
+
+    # Input 1: presenter video take (keyed + optional despill + scaled + placed)
+    in_args.extend(["-i", str(layers.presenter_path)])
+    px, py, pw, ph = layers.placement_box
+    key = comp.key
+
+    pres_dur = layers.presenter_info.duration or 0.0
+    pres_steps = [f"fps={FPS}"]
+    if pres_dur < dur + 0.5:
+        extra_p = max(0.5, dur - pres_dur + 1.0)
+        pres_steps.append(f"tpad=stop_mode=clone:stop_duration={extra_p:.3f}")
+    pres_steps.extend(
+        [
+            f"trim=duration={dur:.6f}",
+            "setpts=PTS-STARTPTS",
+            f"chromakey=color={key.color}:similarity={key.similarity:.4f}:blend={key.blend:.4f}",
+            "format=rgba",
+        ]
+    )
+    if key.despill:
+        pres_steps.append(f"despill=type={key.despill_type}")
+    pres_steps.extend([f"scale={pw}:{ph}:flags=lanczos", "setsar=1"])
+    filter_parts.append(f"[1:v]{','.join(pres_steps)}[pres]")
+
+    next_idx = 2
+    if layers.foreground_path is not None and layers.foreground_info is not None:
+        filter_parts.append(f"[bg][pres]overlay=x={px}:y={py}:eof_action=pass[comp1]")
+        if layers.foreground_info.is_image:
+            in_args.extend(["-loop", "1", "-framerate", str(FPS), "-i", str(layers.foreground_path)])
+        else:
+            in_args.extend(["-stream_loop", "-1", "-i", str(layers.foreground_path)])
+        filter_parts.append(
+            f"[2:v]scale={W}:{H}:flags=lanczos,setsar=1,format=rgba,"
+            f"fps={FPS},trim=duration={dur:.6f},setpts=PTS-STARTPTS[fg]"
+        )
+        filter_parts.append("[comp1][fg]overlay=x=0:y=0[vbase]")
+        next_idx = 3
+    else:
+        filter_parts.append(f"[bg][pres]overlay=x={px}:y={py}:eof_action=pass[vbase]")
+
+    return in_args, filter_parts, "[vbase]", next_idx
+
+
+def _render_composite_base(
+    plan: EpisodePlan,
+    seg: PlannedSegment,
+) -> tuple[Path, MediaInfo]:
+    """Render a 3-layer composite scene to a cached intermediate video so existing visual_treatment applies."""
+    p = plan.project
+    comp = seg.spec.visual.composite
+    layers = seg.composite_layers
+    if comp is None or layers is None:
+        raise BuildError(f"Segment '{seg.spec.id}' missing composite layers.")
+
+    composites_dir = plan.paths.cache_dir / "composites"
+    composites_dir.mkdir(parents=True, exist_ok=True)
+    base_key = sha256_json(
+        {
+            "kind": "composite_base",
+            "background_hash": layers.background_hash,
+            "background_mode": comp.background_mode,
+            "presenter_hash": layers.presenter_hash,
+            "foreground_hash": layers.foreground_hash,
+            "key": comp.key.to_cache_dict(),
+            "placement": comp.placement.to_cache_dict(),
+            "duration": round(seg.duration, 4),
+            "width": p.width,
+            "height": p.height,
+            "fps": p.fps,
+            "tool_version": __version__,
+        }
+    )[:24]
+    base_path = composites_dir / f"{seg.spec.id}_{base_key}.mp4"
+
+    if base_path.exists():
+        try:
+            info = probe_media(base_path)
+            if (
+                info.has_video
+                and info.duration is not None
+                and abs(info.duration - seg.duration) <= DURATION_TOLERANCE_SECONDS
+            ):
+                return base_path, info
+        except FFmpegError:
+            pass
+
+    comp_in_args, comp_filters, base_label, _ = _build_composite_filter_chain(plan, seg)
+    tmp_base = atomic_tmp_path(base_path)
+    run_ffmpeg(
+        [
+            *comp_in_args,
+            "-filter_complex",
+            ";".join(comp_filters),
+            "-map",
+            base_label,
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "16",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(p.fps),
+            "-video_track_timescale",
+            "90000",
+            "-t",
+            f"{seg.duration:.6f}",
+            "-f",
+            "mp4",
+            str(tmp_base),
+        ],
+        description=f"render composite base for segment '{seg.spec.id}'",
+    )
+    base_info = verify_and_commit(
+        tmp_base,
+        base_path,
+        expected_duration=seg.duration,
+        tolerance=DURATION_TOLERANCE_SECONDS,
+        require_video=True,
+        require_audio=False,
+    )
+    return base_path, base_info
+
+
 def render_segment(
     plan: EpisodePlan,
     seg: PlannedSegment,
@@ -975,19 +1405,47 @@ def render_segment(
             )
             card_pngs.append(card_path)
 
-    visual_in_args, visual_filter = _build_visual_filter_chain(plan, seg)
+    if seg.spec.visual.kind == "composite" and seg.composite_layers is not None:
+        if seg.spec.visual_treatment is None:
+            comp_in_args, filter_parts, current_label, audio_idx = _build_composite_filter_chain(plan, seg)
+            args: list[str] = [*comp_in_args]
+            args.extend(["-i", str(seg.narration.wav_path)])
+            for c_png in card_pngs:
+                args.extend(["-i", str(c_png)])
+            card_first_idx = audio_idx + 1
+        else:
+            # Render the composite scene to one segment video first, then feed it through the
+            # single existing visual_treatment + card pipeline (no parallel treatment code).
+            base_mp4, base_info = _render_composite_base(plan, seg)
+            treated_spec = replace(
+                seg.spec,
+                visual=VisualSpec(source=str(base_mp4), mode="stretch", start=0.0, kind="standard", composite=None),
+            )
+            treated_seg = replace(seg, spec=treated_spec, visual_path=base_mp4, visual_info=base_info)
+            visual_in_args, visual_filter = _build_visual_filter_chain(plan, treated_seg)
+            args = [*visual_in_args]
+            audio_idx = 1
+            args.extend(["-i", str(seg.narration.wav_path)])
+            for c_png in card_pngs:
+                args.extend(["-i", str(c_png)])
+            filter_parts = [visual_filter]
+            current_label = "[vbase]"
+            card_first_idx = 2
+    else:
+        visual_in_args, visual_filter = _build_visual_filter_chain(plan, seg)
+        args = [*visual_in_args]
+        audio_idx = 1
+        # Input 1: prepared segment narration WAV
+        args.extend(["-i", str(seg.narration.wav_path)])
+        # Inputs 2..: card PNG overlays
+        for c_png in card_pngs:
+            args.extend(["-i", str(c_png)])
+        filter_parts = [visual_filter]
+        current_label = "[vbase]"
+        card_first_idx = 2
 
-    args: list[str] = [*visual_in_args]
-    # Input 1: prepared segment narration WAV
-    args.extend(["-i", str(seg.narration.wav_path)])
-    # Inputs 2..: card PNG overlays
-    for c_png in card_pngs:
-        args.extend(["-i", str(c_png)])
-
-    filter_parts: list[str] = [visual_filter]
-    current_label = "[vbase]"
     for c_idx, card in enumerate(seg.spec.cards):
-        inp_label = f"[{2 + c_idx}:v]"
+        inp_label = f"[{card_first_idx + c_idx}:v]"
         next_label = f"[vc{c_idx}]"
         filter_parts.append(
             f"{current_label}{inp_label}overlay=x={card.x}:y={card.y}:"
@@ -1003,7 +1461,7 @@ def render_segment(
             "-map",
             current_label,
             "-map",
-            "1:a:0",
+            f"{audio_idx}:a:0",
             "-c:v",
             "libx264",
             "-preset",
@@ -1495,6 +1953,17 @@ def build_project(
     cache_misses = 0
 
     for seg in plan.segments:
+        cap_prov = load_capture_provenance(seg.visual_path)
+        if cap_prov is None:
+            narr_audio_path = seg.spec.resolve_narration_audio(plan.project.base_dir)
+            cap_prov = load_capture_provenance(narr_audio_path)
+
+        comp_report = (
+            seg.spec.visual.composite.to_report_dict()
+            if (seg.spec.visual.kind == "composite" and seg.spec.visual.composite is not None)
+            else None
+        )
+
         if only_set is not None and seg.spec.id not in only_set:
             seg_reports.append(
                 SegmentReportEntry(
@@ -1509,7 +1978,8 @@ def build_project(
                     cache_status="skipped",
                     caption_cues=0,
                     visual_treatment=seg.spec.visual_treatment_summary,
-                    voice=_voice_label(seg.spec),
+                    capture_provenance=cap_prov,
+                    composite=comp_report,
                 )
             )
             continue
@@ -1537,7 +2007,8 @@ def build_project(
                 cache_status=status,
                 caption_cues=0,
                 visual_treatment=seg.spec.visual_treatment_summary,
-                voice=_voice_label(seg.spec),
+                capture_provenance=cap_prov,
+                composite=comp_report,
             )
         )
 
@@ -1594,11 +2065,6 @@ def build_project(
         title=plan.project.title,
         lane=plan.project.lane,
         project_file=str(plan.project.project_path),
-        project_voice=(
-            f"{plan.project.voice.name}@{plan.project.voice.speed}"
-            if plan.project.voice is not None
-            else None
-        ),
         partial_only=list(only_segment_ids) if only_segment_ids else None,
         planned_duration_seconds=round(plan.total_duration, 3),
         master_duration_seconds=round(master_info.duration, 3) if (master_info and master_info.duration) else None,

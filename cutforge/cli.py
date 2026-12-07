@@ -23,6 +23,16 @@ from .bank import (
     set_character_voice,
     validate_registry_json,
 )
+from .capture import (
+    CaptureError,
+    DEFAULT_CAPTURE_FPS,
+    DEFAULT_CAPTURE_HEIGHT,
+    DEFAULT_CAPTURE_WIDTH,
+    discover_devices,
+    format_device_inventory,
+    record_capture,
+)
+from .capture_ui import serve_capture_ui
 from .cards import FontNotFoundError
 from .gen.compile import compile_draft
 from .gen.models import GenerationError, VALID_PROVIDERS, redact_secrets
@@ -172,6 +182,91 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"cutforge {__version__}")
 
     sub = parser.add_subparsers(dest="command", required=True)
+
+    # --- v2.3 Webcam Capture ---
+    p_cap = sub.add_parser(
+        "capture",
+        help="Record webcam video + microphone audio to MP4 (or list capture devices).",
+    )
+    p_cap.add_argument(
+        "--list-devices",
+        action="store_true",
+        help="List detected cameras and microphones and exit.",
+    )
+    p_cap.add_argument(
+        "--project",
+        type=Path,
+        default=None,
+        dest="project_path",
+        help="Record directly into <project_dir>/clips/take-NNN.mp4 and print its relative path.",
+    )
+    p_cap.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        dest="out_path",
+        help="Explicit output MP4 path (ignored when --project is set).",
+    )
+    p_cap.add_argument("--camera", default=None, help="Camera number (from --list-devices) or name (default: first).")
+    p_cap.add_argument("--mic", default=None, help="Microphone number (from --list-devices) or name (default: first).")
+    p_cap.add_argument(
+        "--resolution",
+        default=f"{DEFAULT_CAPTURE_WIDTH}x{DEFAULT_CAPTURE_HEIGHT}",
+        help=f"Target capture resolution WxH (default: {DEFAULT_CAPTURE_WIDTH}x{DEFAULT_CAPTURE_HEIGHT}).",
+    )
+    p_cap.add_argument(
+        "--fps",
+        type=int,
+        default=DEFAULT_CAPTURE_FPS,
+        help=f"Target capture frame rate (default: {DEFAULT_CAPTURE_FPS}).",
+    )
+    p_cap.add_argument(
+        "--countdown",
+        type=int,
+        default=0,
+        help="Optional countdown in seconds before recording starts (default: 0).",
+    )
+    p_cap.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Record for a fixed duration in seconds (omit to stop interactively via Enter/Ctrl-C).",
+    )
+    p_cap.add_argument(
+        "--test-source",
+        action="store_true",
+        help="Use synthetic ffmpeg test pattern + tone instead of physical camera/mic.",
+    )
+    p_cap.add_argument(
+        "--ui",
+        action="store_true",
+        help="Launch the local browser Capture Studio UI (alias for `cutforge ui`).",
+    )
+    p_cap.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Local port for --ui (default: 8765; bound to 127.0.0.1).",
+    )
+
+    # --- v2.3.1 Local Capture Studio Web UI ---
+    p_ui = sub.add_parser(
+        "ui",
+        help="Launch the local browser Capture Studio UI (127.0.0.1 only) with live viewfinder and Record button.",
+    )
+    p_ui.add_argument(
+        "--project",
+        type=Path,
+        default=None,
+        dest="project_path",
+        help="Optional CutForge project.json to open immediately in the Capture screen.",
+    )
+    p_ui.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Local port on 127.0.0.1 (default: 8765).",
+    )
 
     # --- v2.1 / v2.2 Voice & Avatar Bank / Character Registry ---
     _build_bank_subparser(sub)
@@ -451,11 +546,54 @@ def _handle_bank_command(args: argparse.Namespace) -> int:
     raise BankError(f"Unknown bank command: {cmd}")
 
 
+def _parse_resolution(res_str: str) -> tuple[int, int]:
+    parts = res_str.lower().split("x")
+    if len(parts) != 2 or not parts[0].strip().isdigit() or not parts[1].strip().isdigit():
+        raise CaptureError(f"Invalid --resolution {res_str!r}; expected WxH (e.g. 1920x1080).")
+    w, h = int(parts[0].strip()), int(parts[1].strip())
+    if w <= 0 or h <= 0:
+        raise CaptureError(f"Invalid --resolution {res_str!r}; width and height must be positive.")
+    return w, h
+
+
+def _handle_capture_command(args: argparse.Namespace) -> int:
+    if args.ui:
+        serve_capture_ui(project_path=args.project_path, port=args.port)
+        return 0
+
+    if args.list_devices:
+        inv = discover_devices()
+        print(format_device_inventory(inv), end="")
+        return 0
+
+    w, h = _parse_resolution(args.resolution)
+    record_capture(
+        output_path=args.out_path,
+        project_path=args.project_path,
+        camera_selector=args.camera,
+        mic_selector=args.mic,
+        width=w,
+        height=h,
+        fps=args.fps,
+        duration=args.duration,
+        countdown=args.countdown,
+        test_source=args.test_source,
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "ui":
+            serve_capture_ui(project_path=args.project_path, port=args.port)
+            return 0
+
+        if args.command == "capture":
+            return _handle_capture_command(args)
+
         if args.command == "bank":
             return _handle_bank_command(args)
 
@@ -574,6 +712,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     except (
+        CaptureError,
         BankError,
         GenerationError,
         BuildError,

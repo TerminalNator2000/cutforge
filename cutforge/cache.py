@@ -44,10 +44,11 @@ def compute_segment_cache_key(
     fps: int,
     visual_start: float = 0.0,
     visual_treatment: VisualTreatmentSpec | None = None,
+    composite: dict[str, Any] | None = None,
     tool_version: str = __version__,
 ) -> str:
     """Compute the deterministic render cache key for a single segment."""
-    payload = {
+    payload: dict[str, Any] = {
         "visual_hash": visual_hash,
         "narration_hash": narration_hash,
         "cards": [c.to_cache_dict() for c in cards],
@@ -60,4 +61,6 @@ def compute_segment_cache_key(
         "fps": fps,
         "tool_version": tool_version,
     }
+    if composite is not None:
+        payload["composite"] = composite
     return sha256_json(payload)[:24]

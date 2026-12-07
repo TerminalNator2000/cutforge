@@ -1,6 +1,7 @@
 """Generate deterministic synthetic fixtures for the shipped CutForge examples.
 
-Run once before building examples/zelle_mini.json or examples/di_reel.json:
+Run once before building examples/zelle_mini.json, examples/di_reel.json,
+or examples/command_post.json:
 
     python3 examples/make_fixtures.py
 """
@@ -138,6 +139,156 @@ def generate_still_image(
     return path
 
 
+def generate_presenter_greenscreen_clip(
+    path: Path,
+    *,
+    duration_seconds: float = 6.0,
+    width: int = 1280,
+    height: int = 720,
+    fps: int = 30,
+    backdrop_color: str = "0x00FF00",
+    torso_color: str = "0xCC2424",
+    mask_color: str = "0x242C3A",
+) -> Path:
+    """Generate a synthetic presenter take on a clean solid-color backdrop for composite testing."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Centered torso + head/mask silhouette with gentle horizontal breathing shift
+    torso_w = int(round(width * 0.28))
+    torso_h = int(round(height * 0.44))
+    torso_x = (width - torso_w) // 2
+    torso_y = height - torso_h
+
+    head_w = int(round(width * 0.14))
+    head_h = int(round(height * 0.24))
+    head_x = (width - head_w) // 2
+    head_y = max(20, torso_y - head_h + 12)
+
+    visor_w = int(round(head_w * 0.68))
+    visor_h = max(14, int(round(head_h * 0.16)))
+    visor_x = (width - visor_w) // 2
+    visor_y = head_y + int(round(head_h * 0.36))
+
+    vf = (
+        f"drawbox=x={torso_x}:y={torso_y}:w={torso_w}:h={torso_h}:color={torso_color}:t=fill,"
+        f"drawbox=x={head_x}:y={head_y}:w={head_w}:h={head_h}:color={mask_color}:t=fill,"
+        f"drawbox=x={visor_x}:y={visor_y}:w={visor_w}:h={visor_h}:color=0xDCE8F4:t=fill,"
+        "format=yuv420p"
+    )
+    _run_ffmpeg(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c={backdrop_color}:s={width}x{height}:r={fps}:d={duration_seconds:.3f}",
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mp4",
+            str(path),
+        ],
+        description=f"generate presenter greenscreen clip {path.name}",
+    )
+    return path
+
+
+def generate_battlefield_clip(
+    path: Path,
+    *,
+    duration_seconds: float = 3.0,
+    width: int = 1280,
+    height: int = 720,
+    fps: int = 30,
+) -> Path:
+    """Generate a synthetic tactical night-battlefield background plate (loops cleanly)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    horizon_y = int(round(height * 0.64))
+    ridge_h = height - horizon_y
+    vf = (
+        # Distant smoky blue-slate ridge along the lower third
+        f"drawbox=x=0:y={horizon_y}:w={width}:h={ridge_h}:color=0x16243B:t=fill,"
+        # Left & right tactical distant beacon glows
+        f"drawbox=x={int(width * 0.14)}:y={horizon_y - 36}:w=38:h=36:color=0xD87A28@0.85:t=fill,"
+        f"drawbox=x={int(width * 0.80)}:y={horizon_y - 28}:w=44:h=28:color=0xC44A24@0.80:t=fill,"
+        # Subtle moving tactical horizon pulse
+        f"drawbox=x='mod(t*180,{width})':y={horizon_y - 6}:w=64:h=6:color=0xF0A830@0.75:t=fill,"
+        "format=yuv420p"
+    )
+    _run_ffmpeg(
+        [
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x143878:s={width}x{height}:r={fps}:d={duration_seconds:.3f}",
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "mp4",
+            str(path),
+        ],
+        description=f"generate battlefield clip {path.name}",
+    )
+    return path
+
+
+def generate_vehicle_frame_plate(
+    path: Path,
+    *,
+    width: int = 1280,
+    height: int = 720,
+    frame_rgb: tuple[int, int, int] = (32, 40, 50),
+) -> Path:
+    """Generate a 1280x720 RGBA command-vehicle interior frame with a transparent center window."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    opaque = (*frame_rgb, 255)
+    trim = (70, 84, 100, 255)
+    amber_led = (235, 168, 42, 255)
+
+    pillar_w = max(80, int(round(width * 0.10)))
+    roof_h = max(48, int(round(height * 0.09)))
+    dash_h = max(84, int(round(height * 0.14)))
+
+    # Left and right armored pillars, roof bar, and lower command console
+    draw.rectangle([0, 0, pillar_w - 1, height - 1], fill=opaque)
+    draw.rectangle([width - pillar_w, 0, width - 1, height - 1], fill=opaque)
+    draw.rectangle([0, 0, width - 1, roof_h - 1], fill=opaque)
+    draw.rectangle([0, height - dash_h, width - 1, height - 1], fill=opaque)
+
+    # Inner metallic viewport bezel
+    draw.rectangle(
+        [pillar_w, roof_h, width - pillar_w - 1, height - dash_h - 1],
+        outline=trim,
+        width=4,
+    )
+
+    # Console instrument indicator bars on the lower dashboard
+    for idx in range(5):
+        bx = pillar_w + 36 + idx * 54
+        by = height - dash_h + 28
+        draw.rectangle([bx, by, bx + 32, by + 12], fill=amber_led)
+
+    img.save(path, format="PNG")
+    return path
+
+
 def build_all_fixtures(base_dir: Path = EXAMPLES_DIR) -> None:
     clips_dir = base_dir / "clips"
     audio_dir = base_dir / "audio"
@@ -192,6 +343,12 @@ def build_all_fixtures(base_dir: Path = EXAMPLES_DIR) -> None:
         json.dumps(timings_payload, indent=2) + "\n",
         encoding="utf-8",
     )
+
+    # --- 3. Command Post Composite fixtures (3-layer scene: battlefield + presenter + vehicle frame) ---
+    generate_presenter_greenscreen_clip(clips_dir / "presenter_fixture.mp4", duration_seconds=6.0)
+    generate_battlefield_clip(clips_dir / "battlefield_fixture.mp4", duration_seconds=3.0)
+    generate_vehicle_frame_plate(clips_dir / "vehicle_frame_fixture.png")
+    generate_wav(audio_dir / "command_post_narration.wav", 6.00, freq_hz=210.0)
 
     print(f"Generated example fixtures in {clips_dir} and {audio_dir}.")
 

@@ -23,7 +23,8 @@ class SegmentReportEntry:
     cache_status: str  # "hit", "miss", "skipped"
     caption_cues: int = 0
     visual_treatment: str = "none"
-    voice: str = "—"
+    capture_provenance: dict[str, Any] | None = None
+    composite: dict[str, Any] | None = None
 
 
 @dataclass
@@ -48,10 +49,13 @@ class BuildReport:
     segments: list[SegmentReportEntry]
     frame_check_paths: list[str]
     warnings: list[str]
-    project_voice: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        for seg in data.get("segments", []):
+            if seg.get("composite") is None:
+                seg.pop("composite", None)
+        return data
 
 
 def _fmt_mb(size_bytes: int | None) -> str:
@@ -66,7 +70,6 @@ def format_human_report(report: BuildReport) -> str:
         "=" * 78,
         f"Lane:            {report.lane or '(none)'}",
         f"Project:         {report.project_file}",
-        f"Project voice:   {report.project_voice or '(none — per-segment voices)'}",
         f"Built (UTC):     {report.built_at_utc}",
         f"Tool version:    {report.tool_version}",
         f"Planned runtime: {report.planned_duration_seconds:.2f}s",
@@ -89,15 +92,45 @@ def format_human_report(report: BuildReport) -> str:
     lines.append("")
     lines.append("Segments:")
     lines.append(
-        f"  {'ID':<16} {'Offset':>8} {'Dur':>8} {'Theme':<10} {'Mode':<8} {'Cards':>5} {'Cues':>5} {'Cache':<7} Treatment Voice"
+        f"  {'ID':<16} {'Offset':>8} {'Dur':>8} {'Theme':<10} {'Mode':<8} {'Cards':>5} {'Cues':>5} {'Cache':<7} Treatment"
     )
     lines.append("  " + "-" * 94)
     for seg in report.segments:
         lines.append(
             f"  {seg.id:<16} {seg.offset_seconds:>7.2f}s {seg.probed_duration:>7.2f}s "
             f"{seg.theme:<10} {seg.visual_mode:<8} {seg.cards_rendered:>5d} {seg.caption_cues:>5d} "
-            f"{seg.cache_status:<7} {seg.visual_treatment} voice={seg.voice}"
+            f"{seg.cache_status:<7} {seg.visual_treatment}"
         )
+
+    captured_segs = [seg for seg in report.segments if seg.capture_provenance]
+    if captured_segs:
+        lines.append("")
+        lines.append(f"Capture Provenance ({len(captured_segs)} segment(s)):")
+        for seg in captured_segs:
+            cp = seg.capture_provenance or {}
+            res_str = f"{cp.get('actual_width')}x{cp.get('actual_height')}@{cp.get('actual_fps')}fps"
+            lines.append(
+                f"  - {seg.id}: {cp.get('source')} | camera={cp.get('camera')} | "
+                f"mic={cp.get('microphone') or 'none'} | {res_str} [{cp.get('backend')}]"
+            )
+
+    composite_segs = [seg for seg in report.segments if seg.composite]
+    if composite_segs:
+        lines.append("")
+        lines.append(f"Composite Scenes ({len(composite_segs)} segment(s)):")
+        for seg in composite_segs:
+            comp = seg.composite or {}
+            layers = comp.get("layers") or {}
+            key = comp.get("key") or {}
+            place = comp.get("placement") or {}
+            fg_label = layers.get("foreground") or "none"
+            lines.append(
+                f"  - {seg.id}: bg={layers.get('background')} ({layers.get('background_mode')}) | "
+                f"presenter={layers.get('presenter')} | fg={fg_label} | "
+                f"key={key.get('color')} sim={key.get('similarity')} blend={key.get('blend')} "
+                f"despill={str(key.get('despill')).lower()} | "
+                f"placement={place.get('anchor')} scale={place.get('scale')}"
+            )
 
     if report.frame_check_paths:
         lines.append("")

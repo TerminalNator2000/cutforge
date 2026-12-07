@@ -1,0 +1,48 @@
+{
+  "title": "Command Post Composite Demo",
+  "lane": "behind-the-mask",
+  "size_cap_mb": 20.0,
+  "gap_seconds": 0.4,
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "segments": [
+    {
+      "id": "command_brief",
+      "narration_audio": "audio/command_post_narration.wav",
+      "caption_text": "Mobile command post online. Sector four telemetry is live behind us while unit operations coordinate from inside the vehicle.",
+      "visual": {
+        "kind": "composite",
+        "composite": {
+          "background": "clips/battlefield_fixture.mp4",
+          "background_mode": "loop",
+          "presenter": "clips/presenter_fixture.mp4",
+          "foreground": "clips/vehicle_frame_fixture.png",
+          "key": {
+            "color": "0x00FF00",
+            "similarity": 0.25,
+            "blend": 0.08,
+            "despill": true
+          },
+          "placement": {
+            "anchor": "center",
+            "scale": 1.0
+          }
+        }
+      },
+      "theme": "amber",
+      "cards": [
+        {
+          "start": 0.5,
+          "end": 5.5,
+          "x": 150,
+          "y": 82,
+          "lines": [
+            "MOBILE COMMAND POST",
+            "3-layer composite: battlefield + presenter + vehicle frame"
+          ]
+        }
+      ]
+    }
+  ]
+}

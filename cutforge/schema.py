@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
 from .cutmap import TimingsFile, load_timings_file
 
 
@@ -23,6 +25,16 @@ THEMES: dict[str, str] = {
 VALID_VISUAL_MODES: tuple[str, ...] = ("loop", "stretch", "still")
 VALID_CROP_PRESETS: tuple[str, ...] = ("full", "tight_center", "tight_left", "tight_right")
 VALID_ZOOM_MODES: tuple[str, ...] = ("none", "push_in", "pull_out")
+VALID_PLACEMENT_ANCHORS: tuple[str, ...] = ("center", "left_third", "right_third", "custom")
+VALID_COMPOSITE_BG_MODES: tuple[str, ...] = ("loop", "still", "stretch")
+NAMED_KEY_COLORS: dict[str, str] = {
+    "green": "0x00FF00",
+    "blue": "0x0000FF",
+}
+HEX_KEY_COLOR_RE = re.compile(r"^(?:0x|#)([0-9a-fA-F]{6})$")
+SOLID_BACKDROP_NOTE = (
+    "Composite keying requires a presenter take shot against a single, evenly lit solid-color backdrop."
+)
 
 DEFAULT_TTS_CMD = (
     "/opt/hatch/bin/tts speak --voice {voice} --speed {speed} --text-stdin --output {out}"
@@ -61,10 +73,90 @@ class VoiceSpec:
 
 
 @dataclass(frozen=True)
+class KeySpec:
+    color: str = "0x00FF00"
+    similarity: float = 0.25
+    blend: float = 0.08
+    despill: bool = True
+
+    @property
+    def rgb(self) -> tuple[int, int, int]:
+        hex_part = self.color[2:]
+        return (int(hex_part[0:2], 16), int(hex_part[2:4], 16), int(hex_part[4:6], 16))
+
+    @property
+    def despill_type(self) -> str:
+        r, g, b = self.rgb
+        return "blue" if (b > g and b > r) else "green"
+
+    def to_cache_dict(self) -> dict[str, Any]:
+        return {
+            "color": self.color,
+            "similarity": round(self.similarity, 6),
+            "blend": round(self.blend, 6),
+            "despill": self.despill,
+        }
+
+
+@dataclass(frozen=True)
+class PlacementSpec:
+    anchor: str = "center"  # "center", "left_third", "right_third", "custom"
+    x: int | None = None
+    y: int | None = None
+    scale: float = 1.0
+
+    def to_cache_dict(self) -> dict[str, Any]:
+        return {
+            "anchor": self.anchor,
+            "x": self.x,
+            "y": self.y,
+            "scale": round(self.scale, 6),
+        }
+
+
+@dataclass(frozen=True)
+class CompositeSpec:
+    background: str
+    presenter: str
+    foreground: str | None = None
+    background_mode: str = "loop"  # "loop", "still", "stretch"
+    key: KeySpec = field(default_factory=KeySpec)
+    placement: PlacementSpec = field(default_factory=PlacementSpec)
+
+    def resolve_background(self, base_dir: Path) -> Path:
+        p = Path(self.background)
+        return p if p.is_absolute() else (base_dir / p)
+
+    def resolve_presenter(self, base_dir: Path) -> Path:
+        p = Path(self.presenter)
+        return p if p.is_absolute() else (base_dir / p)
+
+    def resolve_foreground(self, base_dir: Path) -> Path | None:
+        if not self.foreground:
+            return None
+        p = Path(self.foreground)
+        return p if p.is_absolute() else (base_dir / p)
+
+    def to_report_dict(self) -> dict[str, Any]:
+        return {
+            "layers": {
+                "background": self.background,
+                "background_mode": self.background_mode,
+                "presenter": self.presenter,
+                "foreground": self.foreground,
+            },
+            "key": self.key.to_cache_dict(),
+            "placement": self.placement.to_cache_dict(),
+        }
+
+
+@dataclass(frozen=True)
 class VisualSpec:
     source: str
-    mode: str  # "loop", "stretch", "still"
+    mode: str  # "loop", "stretch", "still", or "composite"
     start: float = 0.0
+    kind: str = "standard"  # "standard" or "composite"
+    composite: CompositeSpec | None = None
 
     def resolve_path(self, base_dir: Path) -> Path:
         p = Path(self.source)
@@ -209,7 +301,6 @@ class ProjectSpec:
     height: int
     fps: int
     segments: tuple[SegmentSpec, ...]
-    voice: VoiceSpec | None = None
     loop_guard: LoopGuardSpec = field(default_factory=LoopGuardSpec)
     timings_files: dict[Path, TimingsFile] = field(default_factory=dict, repr=False)
     raw_data: dict[str, Any] = field(default_factory=dict, repr=False)
@@ -334,6 +425,333 @@ def get_project_paths(project_path: Path, title: str) -> ProjectPaths:
         report_json_path=base_dir / f"{stem}.report.json",
         report_txt_path=base_dir / f"{stem}.report.txt",
         frames_dir=base_dir / f"{stem}.frames",
+    )
+
+
+def normalize_key_color(raw_color: Any) -> tuple[str | None, str | None]:
+    """Normalize named ('green'/'blue') or hex ('0xRRGGBB'/'#RRGGBB') key color."""
+    if not isinstance(raw_color, str) or not raw_color.strip():
+        return None, f"Invalid key color {raw_color!r}; expected 'green', 'blue', or 6-digit hex (e.g. '0x00FF00'). {SOLID_BACKDROP_NOTE}"
+    cleaned = raw_color.strip()
+    low = cleaned.lower()
+    if low in NAMED_KEY_COLORS:
+        return NAMED_KEY_COLORS[low], None
+    m = HEX_KEY_COLOR_RE.match(cleaned)
+    if m:
+        return f"0x{m.group(1).upper()}", None
+    return None, (
+        f"Malformed key color {raw_color!r}; expected 'green', 'blue', or 6-digit hex ('0xRRGGBB' / '#RRGGBB'). "
+        f"{SOLID_BACKDROP_NOTE}"
+    )
+
+
+def resolve_presenter_placement(
+    placement: PlacementSpec,
+    *,
+    canvas_w: int,
+    canvas_h: int,
+    presenter_w: int,
+    presenter_h: int,
+) -> tuple[int, int, int, int]:
+    """Compute scaled presenter box (px, py, pw, ph) inside canvas (canvas_w, canvas_h)."""
+    ph = max(2, int(round(canvas_h * placement.scale)))
+    if ph > 2 and ph % 2 == 1:
+        ph -= 1
+    aspect = (presenter_w / float(presenter_h)) if (presenter_w > 0 and presenter_h > 0) else (canvas_w / float(canvas_h))
+    pw = max(2, int(round(ph * aspect)))
+    if pw > 2 and pw % 2 == 1:
+        pw -= 1
+
+    if placement.anchor == "custom":
+        px = int(placement.x if placement.x is not None else 0)
+        py = int(placement.y if placement.y is not None else 0)
+    else:
+        if placement.anchor == "left_third":
+            cx = canvas_w / 3.0
+        elif placement.anchor == "right_third":
+            cx = (canvas_w * 2.0) / 3.0
+        else:  # center
+            cx = canvas_w / 2.0
+        px = int(placement.x) if placement.x is not None else int(round(cx - pw / 2.0))
+        py = int(placement.y) if placement.y is not None else int(round(canvas_h - ph))
+    return px, py, pw, ph
+
+
+def is_box_off_frame(px: int, py: int, pw: int, ph: int, canvas_w: int, canvas_h: int) -> bool:
+    """Return True if the presenter rectangle lies completely outside the canvas."""
+    return (px >= canvas_w) or (px + pw <= 0) or (py >= canvas_h) or (py + ph <= 0)
+
+
+def check_image_has_alpha(path: Path) -> tuple[bool, str | None]:
+    """Verify an image foreground plate carries an alpha channel via Pillow."""
+    try:
+        with Image.open(path) as im:
+            bands = im.getbands()
+            if "A" in bands or "a" in bands:
+                return True, None
+            if im.mode == "P" and "transparency" in im.info:
+                return True, None
+            return False, (
+                f"Foreground plate '{path.name}' has no alpha channel (image mode {im.mode!r}); "
+                "foreground plates must carry an alpha channel (e.g. RGBA PNG)."
+            )
+    except Exception as exc:
+        return False, f"Cannot read foreground image '{path.name}': {exc}"
+
+
+def _parse_composite_visual(
+    raw_comp: Any,
+    loc: str,
+    base_dir: Path,
+    canvas_w: int,
+    canvas_h: int,
+    issues: list[ValidationIssue],
+) -> CompositeSpec | None:
+    if not isinstance(raw_comp, dict):
+        issues.append(
+            ValidationIssue(
+                "error",
+                f"{loc}.visual.composite",
+                "Composite visual requires a 'composite' object with 'background' and 'presenter'.",
+            )
+        )
+        return None
+
+    # Background (required; accepts string path or {"source": ..., "mode": ...})
+    raw_bg = raw_comp.get("background")
+    bg_source = ""
+    bg_mode = raw_comp.get("background_mode", "loop")
+    if isinstance(raw_bg, dict):
+        bg_source = str(raw_bg.get("source") or "").strip()
+        if "mode" in raw_bg and raw_bg["mode"] is not None:
+            bg_mode = raw_bg["mode"]
+    elif isinstance(raw_bg, str):
+        bg_source = raw_bg.strip()
+
+    if not bg_source:
+        issues.append(
+            ValidationIssue("error", f"{loc}.visual.composite.background", "Missing or empty composite 'background' source.")
+        )
+    else:
+        bg_path = Path(bg_source)
+        if not bg_path.is_absolute():
+            bg_path = base_dir / bg_path
+        if not bg_path.is_file():
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    f"{loc}.visual.composite.background",
+                    f"Composite background file not found: {bg_source} (resolved: {bg_path})",
+                )
+            )
+
+    if not isinstance(bg_mode, str) or bg_mode not in VALID_COMPOSITE_BG_MODES:
+        issues.append(
+            ValidationIssue(
+                "error",
+                f"{loc}.visual.composite.background_mode",
+                f"Invalid background_mode {bg_mode!r}; expected one of: {', '.join(VALID_COMPOSITE_BG_MODES)}.",
+            )
+        )
+        bg_mode = "loop"
+
+    # Presenter (required)
+    raw_pres = raw_comp.get("presenter")
+    pres_source = raw_pres.strip() if isinstance(raw_pres, str) else ""
+    if not pres_source:
+        issues.append(
+            ValidationIssue(
+                "error",
+                f"{loc}.visual.composite.presenter",
+                f"Missing or empty composite 'presenter' source. {SOLID_BACKDROP_NOTE}",
+            )
+        )
+    else:
+        pres_path = Path(pres_source)
+        if not pres_path.is_absolute():
+            pres_path = base_dir / pres_path
+        if not pres_path.is_file():
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    f"{loc}.visual.composite.presenter",
+                    f"Composite presenter file not found: {pres_source} (resolved: {pres_path})",
+                )
+            )
+
+    # Foreground (optional; if supplied, must exist and carry alpha channel)
+    raw_fg = raw_comp.get("foreground")
+    fg_source: str | None = None
+    if raw_fg is not None:
+        if not isinstance(raw_fg, str) or not raw_fg.strip():
+            issues.append(
+                ValidationIssue("error", f"{loc}.visual.composite.foreground", "'foreground' must be a non-empty path string or null.")
+            )
+        else:
+            fg_source = raw_fg.strip()
+            fg_path = Path(fg_source)
+            if not fg_path.is_absolute():
+                fg_path = base_dir / fg_path
+            if not fg_path.is_file():
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.visual.composite.foreground",
+                        f"Composite foreground file not found: {fg_source} (resolved: {fg_path})",
+                    )
+                )
+            else:
+                has_alpha, alpha_err = check_image_has_alpha(fg_path)
+                if not has_alpha and alpha_err:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.foreground",
+                            alpha_err,
+                        )
+                    )
+
+    # Keying config
+    raw_key = raw_comp.get("key")
+    key_color = "0x00FF00"
+    key_sim = 0.25
+    key_blend = 0.08
+    key_despill: bool | None = None
+
+    if raw_key is not None:
+        if not isinstance(raw_key, dict):
+            issues.append(
+                ValidationIssue("error", f"{loc}.visual.composite.key", f"'key' must be an object. {SOLID_BACKDROP_NOTE}")
+            )
+        else:
+            if "color" in raw_key and raw_key["color"] is not None:
+                norm_c, c_err = normalize_key_color(raw_key["color"])
+                if c_err or norm_c is None:
+                    issues.append(ValidationIssue("error", f"{loc}.visual.composite.key.color", c_err or "Invalid key color."))
+                else:
+                    key_color = norm_c
+            if "similarity" in raw_key and raw_key["similarity"] is not None:
+                sim = raw_key["similarity"]
+                if not _is_number(sim) or not (0.0 < float(sim) <= 1.0):
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.key.similarity",
+                            f"'key.similarity' must be in (0.0, 1.0] (got {sim!r}).",
+                        )
+                    )
+                else:
+                    key_sim = float(sim)
+            if "blend" in raw_key and raw_key["blend"] is not None:
+                bld = raw_key["blend"]
+                if not _is_number(bld) or not (0.0 <= float(bld) <= 1.0):
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.key.blend",
+                            f"'key.blend' must be in [0.0, 1.0] (got {bld!r}).",
+                        )
+                    )
+                else:
+                    key_blend = float(bld)
+            if "despill" in raw_key and raw_key["despill"] is not None:
+                if not isinstance(raw_key["despill"], bool):
+                    issues.append(
+                        ValidationIssue("error", f"{loc}.visual.composite.key.despill", "'key.despill' must be a boolean.")
+                    )
+                else:
+                    key_despill = raw_key["despill"]
+
+    # Default despill ON for green keys, OFF otherwise unless explicitly specified
+    if key_despill is None:
+        hex_p = key_color[2:]
+        kr, kg, kb = int(hex_p[0:2], 16), int(hex_p[2:4], 16), int(hex_p[4:6], 16)
+        key_despill = (kg > kr and kg > kb)
+
+    key_spec = KeySpec(color=key_color, similarity=key_sim, blend=key_blend, despill=key_despill)
+
+    # Placement config
+    raw_place = raw_comp.get("placement")
+    anchor = "center"
+    px_opt: int | None = None
+    py_opt: int | None = None
+    scale = 1.0
+
+    if raw_place is not None:
+        if not isinstance(raw_place, dict):
+            issues.append(ValidationIssue("error", f"{loc}.visual.composite.placement", "'placement' must be an object."))
+        else:
+            if "anchor" in raw_place and raw_place["anchor"] is not None:
+                anc = raw_place["anchor"]
+                if not isinstance(anc, str) or anc not in VALID_PLACEMENT_ANCHORS:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.placement.anchor",
+                            f"Invalid placement anchor {anc!r}; expected one of: {', '.join(VALID_PLACEMENT_ANCHORS)}.",
+                        )
+                    )
+                else:
+                    anchor = anc
+            if "scale" in raw_place and raw_place["scale"] is not None:
+                sc = raw_place["scale"]
+                if not _is_number(sc) or float(sc) <= 0.0 or float(sc) > 4.0:
+                    issues.append(
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.composite.placement.scale",
+                            f"'placement.scale' must be in (0, 4.0] (got {sc!r}).",
+                        )
+                    )
+                else:
+                    scale = float(sc)
+            if "x" in raw_place and raw_place["x"] is not None:
+                if not _is_number(raw_place["x"]):
+                    issues.append(ValidationIssue("error", f"{loc}.visual.composite.placement.x", "'placement.x' must be numeric."))
+                else:
+                    px_opt = int(round(float(raw_place["x"])))
+            if "y" in raw_place and raw_place["y"] is not None:
+                if not _is_number(raw_place["y"]):
+                    issues.append(ValidationIssue("error", f"{loc}.visual.composite.placement.y", "'placement.y' must be numeric."))
+                else:
+                    py_opt = int(round(float(raw_place["y"])))
+
+            if anchor == "custom" and (px_opt is None or py_opt is None):
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.visual.composite.placement",
+                        "Placement anchor 'custom' requires numeric 'x' and 'y'.",
+                    )
+                )
+
+    placement_spec = PlacementSpec(anchor=anchor, x=px_opt, y=py_opt, scale=scale)
+
+    # Schema-level bounds check (catches clearly off-frame placements immediately)
+    est_x, est_y, est_w, est_h = resolve_presenter_placement(
+        placement_spec,
+        canvas_w=canvas_w,
+        canvas_h=canvas_h,
+        presenter_w=canvas_w,
+        presenter_h=canvas_h,
+    )
+    if is_box_off_frame(est_x, est_y, est_w, est_h, canvas_w, canvas_h):
+        issues.append(
+            ValidationIssue(
+                "error",
+                f"{loc}.visual.composite.placement",
+                f"Placement ({anchor}, x={est_x}, y={est_y}, scale={scale}) places presenter completely off-frame "
+                f"for canvas {canvas_w}x{canvas_h}.",
+            )
+        )
+
+    return CompositeSpec(
+        background=bg_source,
+        presenter=pres_source,
+        foreground=fg_source,
+        background_mode=bg_mode,
+        key=key_spec,
+        placement=placement_spec,
     )
 
 
@@ -480,27 +898,6 @@ def _parse_visual_treatment(
     )
 
 
-def _parse_voice_spec(
-    raw_voice: Any,
-    loc: str,
-    issues: list[ValidationIssue],
-) -> VoiceSpec | None:
-    """Parse a {"name": ..., "speed": ...} voice object; None when absent, error issues when malformed."""
-    if raw_voice is None:
-        return None
-    if not isinstance(raw_voice, dict):
-        issues.append(ValidationIssue("error", loc, "'voice' must be an object."))
-        return None
-    v_name = raw_voice.get("name", "")
-    v_speed = raw_voice.get("speed", 100)
-    if not isinstance(v_name, str) or not v_name.strip():
-        issues.append(ValidationIssue("error", f"{loc}.name", "'voice.name' must be a non-empty string."))
-    if not _is_number(v_speed) or float(v_speed) <= 0:
-        issues.append(ValidationIssue("error", f"{loc}.speed", "'voice.speed' must be a positive number."))
-        v_speed = 100
-    return VoiceSpec(name=str(v_name), speed=int(round(float(v_speed))))
-
-
 def _parse_loop_guard(raw_lg: Any, issues: list[ValidationIssue]) -> LoopGuardSpec:
     if raw_lg is None:
         return LoopGuardSpec()
@@ -628,11 +1025,6 @@ def load_project(
     if not isinstance(tts_cmd, str) or not tts_cmd.strip():
         issues.append(ValidationIssue("error", "project.tts_cmd", "'tts_cmd' must be a non-empty string."))
         tts_cmd = DEFAULT_TTS_CMD
-
-    # Project-level voice (v1.2, restored in v2.2): segments without an explicit
-    # voice inherit this. Absent project voice keeps the per-segment behaviour
-    # unchanged.
-    project_voice = _parse_voice_spec(raw.get("voice"), "project.voice", issues)
 
     width = raw.get("width", DEFAULT_WIDTH)
     height = raw.get("height", DEFAULT_HEIGHT)
@@ -843,20 +1235,31 @@ def load_project(
                 )
             )
 
-        # Voice: explicit segment voice wins; otherwise inherit the project voice;
-        # with no project voice, narration_text falls back to the historic "default" voice.
+        # Voice
         voice_spec: VoiceSpec | None = None
         raw_voice = seg_raw.get("voice")
         if raw_voice is not None:
-            voice_spec = _parse_voice_spec(raw_voice, f"{loc}.voice", issues)
+            if not isinstance(raw_voice, dict):
+                issues.append(ValidationIssue("error", f"{loc}.voice", "'voice' must be an object."))
+            else:
+                v_name = raw_voice.get("name", "")
+                v_speed = raw_voice.get("speed", 100)
+                if not isinstance(v_name, str) or not v_name.strip():
+                    issues.append(ValidationIssue("error", f"{loc}.voice.name", "'voice.name' must be a non-empty string."))
+                if not _is_number(v_speed) or float(v_speed) <= 0:
+                    issues.append(ValidationIssue("error", f"{loc}.voice.speed", "'voice.speed' must be a positive number."))
+                    v_speed = 100
+                voice_spec = VoiceSpec(name=str(v_name), speed=int(round(float(v_speed))))
         elif has_text:
-            voice_spec = project_voice if project_voice is not None else VoiceSpec(name="default", speed=100)
+            voice_spec = VoiceSpec(name="default", speed=100)
 
-        # Visual
+        # Visual (standard media source OR v2.4 composite scene)
         raw_visual = seg_raw.get("visual")
         visual_source = ""
         visual_mode = "loop"
         visual_start = 0.0
+        visual_kind = "standard"
+        composite_spec: CompositeSpec | None = None
         if not isinstance(raw_visual, dict):
             issues.append(ValidationIssue("error", f"{loc}.visual", "Missing or invalid 'visual' object."))
         else:
@@ -868,42 +1271,64 @@ def load_project(
                         "Ignoring forbidden hand-typed 'duration' field on visual.",
                     )
                 )
-            v_src = raw_visual.get("source")
-            if not isinstance(v_src, str) or not v_src.strip():
-                issues.append(ValidationIssue("error", f"{loc}.visual.source", "Missing or empty 'visual.source'."))
-            else:
-                visual_source = v_src
-                v_path = Path(visual_source)
-                if not v_path.is_absolute():
-                    v_path = base_dir / v_path
-                if not v_path.exists():
-                    issues.append(
-                        ValidationIssue(
-                            "error",
-                            f"{loc}.visual.source",
-                            f"Visual source file not found: {visual_source} (resolved: {v_path})",
-                        )
-                    )
-            v_mode = raw_visual.get("mode")
-            if not isinstance(v_mode, str) or v_mode not in VALID_VISUAL_MODES:
+            raw_kind = raw_visual.get("kind", "standard")
+            if raw_kind == "composite":
+                visual_kind = "composite"
+                visual_mode = "composite"
+                composite_spec = _parse_composite_visual(
+                    raw_visual.get("composite"),
+                    loc,
+                    base_dir,
+                    width,
+                    height,
+                    issues,
+                )
+                visual_source = composite_spec.presenter if composite_spec else ""
+            elif raw_kind != "standard":
                 issues.append(
                     ValidationIssue(
                         "error",
-                        f"{loc}.visual.mode",
-                        f"Invalid visual mode {v_mode!r}; expected one of: {', '.join(VALID_VISUAL_MODES)}.",
+                        f"{loc}.visual.kind",
+                        f"Invalid visual kind {raw_kind!r}; expected 'standard' or 'composite'.",
                     )
                 )
             else:
-                visual_mode = v_mode
-
-            if "start" in raw_visual and raw_visual["start"] is not None:
-                v_start = raw_visual["start"]
-                if not _is_number(v_start) or float(v_start) < 0:
+                v_src = raw_visual.get("source")
+                if not isinstance(v_src, str) or not v_src.strip():
+                    issues.append(ValidationIssue("error", f"{loc}.visual.source", "Missing or empty 'visual.source'."))
+                else:
+                    visual_source = v_src
+                    v_path = Path(visual_source)
+                    if not v_path.is_absolute():
+                        v_path = base_dir / v_path
+                    if not v_path.exists():
+                        issues.append(
+                            ValidationIssue(
+                                "error",
+                                f"{loc}.visual.source",
+                                f"Visual source file not found: {visual_source} (resolved: {v_path})",
+                            )
+                        )
+                v_mode = raw_visual.get("mode")
+                if not isinstance(v_mode, str) or v_mode not in VALID_VISUAL_MODES:
                     issues.append(
-                        ValidationIssue("error", f"{loc}.visual.start", "'visual.start' must be a number >= 0.")
+                        ValidationIssue(
+                            "error",
+                            f"{loc}.visual.mode",
+                            f"Invalid visual mode {v_mode!r}; expected one of: {', '.join(VALID_VISUAL_MODES)}.",
+                        )
                     )
                 else:
-                    visual_start = float(v_start)
+                    visual_mode = v_mode
+
+                if "start" in raw_visual and raw_visual["start"] is not None:
+                    v_start = raw_visual["start"]
+                    if not _is_number(v_start) or float(v_start) < 0:
+                        issues.append(
+                            ValidationIssue("error", f"{loc}.visual.start", "'visual.start' must be a number >= 0.")
+                        )
+                    else:
+                        visual_start = float(v_start)
 
         # Visual treatment
         visual_treatment = _parse_visual_treatment(seg_raw.get("visual_treatment"), loc, issues)
@@ -1022,7 +1447,13 @@ def load_project(
         parsed_segments.append(
             SegmentSpec(
                 id=seg_id,
-                visual=VisualSpec(source=visual_source, mode=visual_mode, start=visual_start),
+                visual=VisualSpec(
+                    source=visual_source,
+                    mode=visual_mode,
+                    start=visual_start,
+                    kind=visual_kind,
+                    composite=composite_spec,
+                ),
                 theme=theme_val,
                 narration_text=narration_text,
                 narration_audio=narration_audio,
@@ -1034,52 +1465,6 @@ def load_project(
                 treatment=treatment_spec,
                 visual_treatment=visual_treatment,
                 cards=tuple(parsed_cards),
-            )
-        )
-
-    # Project-level voice consistency (v1.2, restored in v2.2): warn — never
-    # silently — when one project mixes narration voices across its TTS
-    # segments, or mixes narration sources, so a voice or pacing drift is
-    # visible at `check` time.
-    tts_voices: dict[str, VoiceSpec] = {}
-    source_kinds: dict[str, list[str]] = {}
-    for seg in parsed_segments:
-        if seg.narration_text is not None:
-            kind = "narration_text"
-        elif seg.narration_audio is not None:
-            kind = "narration_audio"
-        else:
-            kind = "timings"
-        source_kinds.setdefault(kind, []).append(seg.id)
-        if seg.narration_text is not None and seg.voice is not None:
-            tts_voices[seg.id] = seg.voice
-    distinct_voices = {(v.name, v.speed) for v in tts_voices.values()}
-    if len(distinct_voices) > 1:
-        by_voice: dict[tuple[str, int], list[str]] = {}
-        for sid, v in tts_voices.items():
-            by_voice.setdefault((v.name, v.speed), []).append(sid)
-        parts = "; ".join(
-            f"{name}@{speed}: {', '.join(sorted(ids))}"
-            for (name, speed), ids in sorted(by_voice.items())
-        )
-        issues.append(
-            ValidationIssue(
-                "warning",
-                "project.voice",
-                f"Segments mix narration voices — {parts}. "
-                "Set one project-level 'voice' so narration stays consistent across segments.",
-            )
-        )
-    if len(source_kinds) > 1:
-        parts = "; ".join(
-            f"{kind}: {', '.join(ids)}" for kind, ids in sorted(source_kinds.items())
-        )
-        issues.append(
-            ValidationIssue(
-                "warning",
-                "project",
-                f"Segments mix narration sources — {parts}. "
-                "One narration source per project keeps voice and pacing consistent.",
             )
         )
 
@@ -1096,7 +1481,6 @@ def load_project(
         height=height,
         fps=fps,
         segments=tuple(parsed_segments),
-        voice=project_voice,
         loop_guard=loop_guard,
         timings_files=valid_timings_files,
         raw_data=raw,

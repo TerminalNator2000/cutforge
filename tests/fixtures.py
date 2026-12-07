@@ -108,7 +108,6 @@ def write_mock_tts_script(path: Path) -> Path:
     script = """\
 import argparse
 import math
-import os
 import struct
 import sys
 import wave
@@ -119,13 +118,6 @@ p.add_argument("--speed", type=int, default=100)
 p.add_argument("--text-stdin", action="store_true")
 p.add_argument("--output", required=True)
 args = p.parse_args()
-
-# Optional invocation log: when CUTFORGE_MOCK_TTS_LOG is set, append one
-# "voice speed" line per invocation (used by the project-voice test).
-_log_path = os.environ.get("CUTFORGE_MOCK_TTS_LOG")
-if _log_path:
-    with open(_log_path, "a", encoding="utf-8") as _lf:
-        _lf.write(f"{args.voice} {args.speed}\\n")
 
 text = sys.stdin.read().strip()
 words = max(1, len(text.split()))
