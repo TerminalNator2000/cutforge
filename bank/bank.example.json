@@ -411,7 +411,7 @@
    "canon": false,
    "voice": {
     "primary": null,
-    "primary_name": "Strong Russian accent \u2014 TTS casting TO CONFIRM (no verified voice ID yet); until cast, performs natively in his own generated clips with the accent specified in the generation prompt",
+    "primary_name": "Strong Russian accent \u2014 casting reference APPROVED by Mark 2026-12-07: IDEA archive 'Russia 2' (Moscow actor, late 50s, English with a strong Russian accent; sample: russian-voice-sample-russia2.mp3). TTS voice ID still TO CONFIRM \u2014 until cast, performs natively in his own generated clips matched to this reference.",
     "gender": "male",
     "provider": null,
     "accent": "Russian (strong)",
@@ -428,7 +428,7 @@
      "speaks natively in his own generated clips until a verified TTS voice is cast \u2014 never dub him with a non-accented voice"
     ]
    },
-   "status": "banked 2026-12-07 at Mark's direction \u2014 character defined, voice casting TO CONFIRM, avatar TO CAST"
+   "status": "banked 2026-12-07 \u2014 character defined; accent reference approved (IDEA Russia 2); TTS casting TO CONFIRM; avatar TO CAST"
   }
  ]
 }
