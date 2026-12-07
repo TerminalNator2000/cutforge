@@ -1,258 +1,404 @@
 {
-  "version": 1,
-  "pairs": [
-    {
-      "id": "btm-masked-host",
-      "name": "Masked Host",
-      "lanes": ["behind-the-mask", "short"],
-      "gender": "male",
-      "canon": true,
-      "voice": {
-        "primary": "avocado_v2:qvd_02331",
-        "primary_name": "Seasoned Walnut",
-        "gender": "male",
-        "provider": "avocado_v2",
-        "accent": "American English",
-        "accent_tag": "en-us",
-        "fallbacks": [
-          {
-            "voice": "avocado_v2:fallback_male_reserved",
-            "voice_name": "Reserved Deep Male",
-            "scope": "all-lanes",
-            "approved_by": null,
-            "approved_on": null,
-            "note": "Fallback approval to be confirmed by Mark"
-          }
-        ]
-      },
-      "avatar": {
-        "kind": "masked_host",
-        "assets": {
-          "front": "bank/assets/btm-masked-host/front.mp4"
-        },
-        "rules": [
-          "mask mouth must NOT move",
-          "calm, composed posture with one measured gesture"
-        ]
-      },
-      "status": "seeded"
+ "version": 1,
+ "pairs": [
+  {
+   "id": "btm-masked-host",
+   "name": "Masked Host",
+   "lanes": [
+    "behind-the-mask",
+    "short"
+   ],
+   "gender": "male",
+   "canon": true,
+   "voice": {
+    "primary": "avocado_v2:qvd_02331",
+    "primary_name": "Seasoned Walnut",
+    "gender": "male",
+    "provider": "avocado_v2",
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": [
+     {
+      "voice": "avocado_v2:fallback_male_reserved",
+      "voice_name": "Reserved Deep Male",
+      "scope": "all-lanes",
+      "approved_by": null,
+      "approved_on": null,
+      "note": "Fallback approval to be confirmed by Mark"
+     }
+    ]
+   },
+   "avatar": {
+    "kind": "masked_host",
+    "assets": {
+     "front": "bank/assets/btm-masked-host/front.mp4"
     },
-    {
-      "id": "btm-female-defender",
-      "name": "Female Defender",
-      "lanes": ["behind-the-mask", "short"],
-      "gender": "female",
-      "canon": true,
-      "voice": {
-        "primary": null,
-        "primary_name": "Female Defender — exact id TO CONFIRM",
-        "gender": null,
-        "provider": null,
-        "accent": "American English",
-        "accent_tag": "en-us",
-        "fallbacks": []
-      },
-      "avatar": {
-        "kind": "female_defender",
-        "assets": {
-          "front": "bank/assets/btm-female-defender/front.mp4"
-        },
-        "rules": [
-          "calm, authoritative defensive briefing delivery",
-          "consistent wardrobe and lighting across angles"
-        ]
-      },
-      "status": "seeded — casting: exact voice id TO CONFIRM"
+    "rules": [
+     "mask mouth must NOT move",
+     "calm, composed posture with one measured gesture"
+    ]
+   },
+   "status": "seeded"
+  },
+  {
+   "id": "btm-female-defender",
+   "name": "Female Defender",
+   "lanes": [
+    "behind-the-mask",
+    "short"
+   ],
+   "gender": "female",
+   "canon": true,
+   "voice": {
+    "primary": null,
+    "primary_name": "Female Defender \u2014 exact id TO CONFIRM",
+    "gender": null,
+    "provider": null,
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "female_defender",
+    "assets": {
+     "front": "bank/assets/btm-female-defender/front.mp4"
     },
-    {
-      "id": "presenter-crucible-female",
-      "name": "Crucible Female Presenter",
-      "lanes": ["training", "reel"],
-      "gender": "female",
-      "canon": false,
-      "voice": {
-        "primary": null,
-        "primary_name": "Crucible Female Presenter — exact id TO CONFIRM",
-        "gender": null,
-        "provider": null,
-        "accent": "American English",
-        "accent_tag": "en-us",
-        "fallbacks": []
-      },
-      "avatar": {
-        "kind": "presenter",
-        "assets": {
-          "front": "bank/assets/presenter-crucible-female/front.mp4"
-        },
-        "rules": [
-          "clear instructional framing with neutral studio backdrop"
-        ]
-      },
-      "status": "seeded — casting: exact voice id TO CONFIRM"
+    "rules": [
+     "calm, authoritative defensive briefing delivery",
+     "consistent wardrobe and lighting across angles"
+    ]
+   },
+   "status": "seeded \u2014 casting: exact voice id TO CONFIRM"
+  },
+  {
+   "id": "presenter-crucible-female",
+   "name": "Crucible Female Presenter",
+   "lanes": [
+    "training",
+    "reel"
+   ],
+   "gender": "female",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Crucible Female Presenter \u2014 exact id TO CONFIRM",
+    "gender": null,
+    "provider": null,
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-crucible-female/front.mp4"
     },
-    {
-      "id": "narration-training-male",
-      "name": "Training Male Narration",
-      "lanes": ["training"],
-      "gender": "male",
-      "canon": false,
-      "voice": {
-        "primary": "avocado_v2:qvd_02331",
-        "primary_name": "Seasoned Walnut",
-        "gender": "male",
-        "provider": "avocado_v2",
-        "accent": "American English",
-        "accent_tag": "en-us",
-        "fallbacks": [
-          {
-            "voice": "avocado_v2:fallback_training_male",
-            "voice_name": "Reserved Training Male",
-            "scope": "training",
-            "approved_by": null,
-            "approved_on": null,
-            "note": "Fallback approval to be confirmed by Mark"
-          }
-        ]
-      },
-      "avatar": {
-        "kind": "none",
-        "assets": {},
-        "rules": [
-          "narration-only presenter for screen-capture software training"
-        ]
-      },
-      "status": "seeded"
+    "rules": [
+     "clear instructional framing with neutral studio backdrop"
+    ]
+   },
+   "status": "seeded \u2014 casting: exact voice id TO CONFIRM"
+  },
+  {
+   "id": "narration-training-male",
+   "name": "Training Male Narration",
+   "lanes": [
+    "training"
+   ],
+   "gender": "male",
+   "canon": false,
+   "voice": {
+    "primary": "avocado_v2:qvd_02331",
+    "primary_name": "Seasoned Walnut",
+    "gender": "male",
+    "provider": "avocado_v2",
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": [
+     {
+      "voice": "avocado_v2:fallback_training_male",
+      "voice_name": "Reserved Training Male",
+      "scope": "training",
+      "approved_by": null,
+      "approved_on": null,
+      "note": "Fallback approval to be confirmed by Mark"
+     }
+    ]
+   },
+   "avatar": {
+    "kind": "none",
+    "assets": {},
+    "rules": [
+     "narration-only presenter for screen-capture software training"
+    ]
+   },
+   "status": "seeded"
+  },
+  {
+   "id": "promo-di-host",
+   "name": "DI Promo Host Variant",
+   "lanes": [
+    "reel"
+   ],
+   "gender": "male",
+   "canon": false,
+   "voice": {
+    "primary": "avocado_v2:qvd_02331",
+    "primary_name": "Seasoned Walnut",
+    "gender": "male",
+    "provider": "avocado_v2",
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "masked_host",
+    "assets": {
+     "front": "bank/assets/promo-di-host/front.mp4"
     },
-    {
-      "id": "promo-di-host",
-      "name": "DI Promo Host Variant",
-      "lanes": ["reel"],
-      "gender": "male",
-      "canon": false,
-      "voice": {
-        "primary": "avocado_v2:qvd_02331",
-        "primary_name": "Seasoned Walnut",
-        "gender": "male",
-        "provider": "avocado_v2",
-        "accent": "American English",
-        "accent_tag": "en-us",
-        "fallbacks": []
-      },
-      "avatar": {
-        "kind": "masked_host",
-        "assets": {
-          "front": "bank/assets/promo-di-host/front.mp4"
-        },
-        "rules": [
-          "vertical 1080x1920 promo framing only — non-canon reel variant",
-          "mask mouth must NOT move"
-        ]
-      },
-      "status": "seeded"
+    "rules": [
+     "vertical 1080x1920 promo framing only \u2014 non-canon reel variant",
+     "mask mouth must NOT move"
+    ]
+   },
+   "status": "seeded"
+  },
+  {
+   "id": "presenter-asian-female-us",
+   "name": "General Presenter \u2014 Asian Female (American)",
+   "lanes": [
+    "training",
+    "reel"
+   ],
+   "gender": "female",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Asian Female / American accent \u2014 exact id TO CONFIRM",
+    "gender": null,
+    "provider": null,
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-asian-female-us/front.mp4"
     },
-    {
-      "id": "presenter-asian-female-us",
-      "name": "General Presenter — Asian Female (American)",
-      "lanes": ["training", "reel"],
-      "gender": "female",
-      "canon": false,
-      "voice": {
-        "primary": null,
-        "primary_name": "Asian Female / American accent — exact id TO CONFIRM",
-        "gender": null,
-        "provider": null,
-        "accent": "American English",
-        "accent_tag": "en-us",
-        "fallbacks": []
-      },
-      "avatar": {
-        "kind": "presenter",
-        "assets": {
-          "front": "bank/assets/presenter-asian-female-us/front.mp4"
-        },
-        "rules": [
-          "keep consistent person and wardrobe across all angles"
-        ]
-      },
-      "status": "seeded — casting: exact voice id TO CONFIRM"
+    "rules": [
+     "keep consistent person and wardrobe across all angles"
+    ]
+   },
+   "status": "seeded \u2014 casting: exact voice id TO CONFIRM"
+  },
+  {
+   "id": "presenter-black-female-gb",
+   "name": "General Presenter \u2014 Black Female (British)",
+   "lanes": [
+    "training",
+    "reel"
+   ],
+   "gender": "female",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Black Female / British accent \u2014 exact id TO CONFIRM",
+    "gender": null,
+    "provider": null,
+    "accent": "British English",
+    "accent_tag": "en-gb",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-black-female-gb/front.mp4"
     },
-    {
-      "id": "presenter-black-female-gb",
-      "name": "General Presenter — Black Female (British)",
-      "lanes": ["training", "reel"],
-      "gender": "female",
-      "canon": false,
-      "voice": {
-        "primary": null,
-        "primary_name": "Black Female / British accent — exact id TO CONFIRM",
-        "gender": null,
-        "provider": null,
-        "accent": "British English",
-        "accent_tag": "en-gb",
-        "fallbacks": []
-      },
-      "avatar": {
-        "kind": "presenter",
-        "assets": {
-          "front": "bank/assets/presenter-black-female-gb/front.mp4"
-        },
-        "rules": [
-          "keep consistent person and wardrobe across all angles"
-        ]
-      },
-      "status": "seeded — casting: exact voice id TO CONFIRM"
+    "rules": [
+     "keep consistent person and wardrobe across all angles"
+    ]
+   },
+   "status": "seeded \u2014 casting: exact voice id TO CONFIRM"
+  },
+  {
+   "id": "presenter-caucasian-male-us",
+   "name": "General Presenter \u2014 Caucasian Male (American)",
+   "lanes": [
+    "training",
+    "reel"
+   ],
+   "gender": "male",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Caucasian Male / American accent \u2014 exact id TO CONFIRM",
+    "gender": null,
+    "provider": null,
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-caucasian-male-us/front.mp4"
     },
-    {
-      "id": "presenter-caucasian-male-us",
-      "name": "General Presenter — Caucasian Male (American)",
-      "lanes": ["training", "reel"],
-      "gender": "male",
-      "canon": false,
-      "voice": {
-        "primary": null,
-        "primary_name": "Caucasian Male / American accent — exact id TO CONFIRM",
-        "gender": null,
-        "provider": null,
-        "accent": "American English",
-        "accent_tag": "en-us",
-        "fallbacks": []
-      },
-      "avatar": {
-        "kind": "presenter",
-        "assets": {
-          "front": "bank/assets/presenter-caucasian-male-us/front.mp4"
-        },
-        "rules": [
-          "keep consistent person and wardrobe across all angles"
-        ]
-      },
-      "status": "seeded — casting: exact voice id TO CONFIRM"
+    "rules": [
+     "keep consistent person and wardrobe across all angles"
+    ]
+   },
+   "status": "seeded \u2014 casting: exact voice id TO CONFIRM"
+  },
+  {
+   "id": "presenter-indian-male-gb-slight",
+   "name": "General Presenter \u2014 Indian Male (Slight British)",
+   "lanes": [
+    "training",
+    "reel"
+   ],
+   "gender": "male",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Indian Male / slight British accent \u2014 exact id TO CONFIRM",
+    "gender": null,
+    "provider": null,
+    "accent": "slight British",
+    "accent_tag": "en-gb-slight",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-indian-male-gb-slight/front.mp4"
     },
-    {
-      "id": "presenter-indian-male-gb-slight",
-      "name": "General Presenter — Indian Male (Slight British)",
-      "lanes": ["training", "reel"],
-      "gender": "male",
-      "canon": false,
-      "voice": {
-        "primary": null,
-        "primary_name": "Indian Male / slight British accent — exact id TO CONFIRM",
-        "gender": null,
-        "provider": null,
-        "accent": "slight British",
-        "accent_tag": "en-gb-slight",
-        "fallbacks": []
-      },
-      "avatar": {
-        "kind": "presenter",
-        "assets": {
-          "front": "bank/assets/presenter-indian-male-gb-slight/front.mp4"
-        },
-        "rules": [
-          "keep consistent person and wardrobe across all angles"
-        ]
-      },
-      "status": "seeded — casting: exact voice id TO CONFIRM"
-    }
-  ]
+    "rules": [
+     "keep consistent person and wardrobe across all angles"
+    ]
+   },
+   "status": "seeded \u2014 casting: exact voice id TO CONFIRM"
+  },
+  {
+   "id": "presenter-cyborg-mark",
+   "name": "Cyborg Mark \u2014 Crucible TED Talks",
+   "lanes": [
+    "reel",
+    "short",
+    "training"
+   ],
+   "gender": "male",
+   "canon": false,
+   "voice": {
+    "primary": "avocado_v2:chip",
+    "primary_name": "Chip (Crucible TED voice, speed 110)",
+    "gender": "male",
+    "provider": "avocado_v2",
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "cyborg_presenter",
+    "assets": {
+     "front": "bank/assets/presenter-cyborg-mark/front.mp4"
+    },
+    "rules": [
+     "identity reference: the approved cyborg portrait of Mark (tan suit, black shirt, blue plaid tie, plating on his right face side)",
+     "voiceover discipline: wide / back / distant shots only under narration \u2014 mouth never readable (silent scope cut)"
+    ]
+   },
+   "status": "banked 2026-12-07 \u2014 the Crucible TED Talk presenter (v5 master + Feature Talks 01\u201309)"
+  },
+  {
+   "id": "presenter-efficiency-female",
+   "name": "Efficiency Presenter \u2014 Female (curly hair, navy blazer)",
+   "lanes": [
+    "reel",
+    "short"
+   ],
+   "gender": "female",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Efficiency Presenter \u2014 native voice (speaks in her own generated clips); TTS casting TO CONFIRM",
+    "gender": "female",
+    "provider": null,
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-efficiency-female/front.mp4"
+    },
+    "rules": [
+     "speaks natively in her own clips \u2014 picture and voice are one take; never dub her with a TTS voice",
+     "wardrobe anchor: navy blazer, dark top; red stage for the problem beat, blue-green for the payoff"
+    ]
+   },
+   "status": "banked 2026-12-07 \u2014 Crucible Efficiency reel (native voice)"
+  },
+  {
+   "id": "presenter-judge-female",
+   "name": "Generous Judge Presenter \u2014 Female (auburn hair, navy blazer)",
+   "lanes": [
+    "reel",
+    "short"
+   ],
+   "gender": "female",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Generous Judge Presenter \u2014 native voice (speaks in her own generated clips); TTS casting TO CONFIRM",
+    "gender": "female",
+    "provider": null,
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-judge-female/front.mp4"
+    },
+    "rules": [
+     "speaks natively in her own clips \u2014 never dub her with a TTS voice",
+     "wardrobe anchor: navy blazer, black blouse; red stage problem beat, blue-green payoff"
+    ]
+   },
+   "status": "banked 2026-12-07 \u2014 Crucible Stories: The Generous Judge (native voice)"
+  },
+  {
+   "id": "presenter-failed-report-female",
+   "name": "Failed Report Presenter \u2014 Female (dark wavy hair, navy blazer)",
+   "lanes": [
+    "reel",
+    "short"
+   ],
+   "gender": "female",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Failed Report Presenter \u2014 native voice (speaks in her own generated clips); TTS casting TO CONFIRM",
+    "gender": "female",
+    "provider": null,
+    "accent": "American English",
+    "accent_tag": "en-us",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-failed-report-female/front.mp4"
+    },
+    "rules": [
+     "speaks natively in her own clips \u2014 never dub her with a TTS voice",
+     "wardrobe anchor: navy blazer, black blouse, headset mic; FAILED-report backdrop is her signature set"
+    ]
+   },
+   "status": "banked 2026-12-07 \u2014 Crucible Stories: The Email Nobody Wanted (native voice)"
+  }
+ ]
 }
