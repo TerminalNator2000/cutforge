@@ -399,6 +399,36 @@
     ]
    },
    "status": "banked 2026-12-07 \u2014 Crucible Stories: The Email Nobody Wanted (native voice)"
+  },
+  {
+   "id": "presenter-russian-male",
+   "name": "Russian Presenter \u2014 Strong Accent (Male)",
+   "lanes": [
+    "reel",
+    "short"
+   ],
+   "gender": "male",
+   "canon": false,
+   "voice": {
+    "primary": null,
+    "primary_name": "Strong Russian accent \u2014 TTS casting TO CONFIRM (no verified voice ID yet); until cast, performs natively in his own generated clips with the accent specified in the generation prompt",
+    "gender": "male",
+    "provider": null,
+    "accent": "Russian (strong)",
+    "accent_tag": "en-ru",
+    "fallbacks": []
+   },
+   "avatar": {
+    "kind": "presenter",
+    "assets": {
+     "front": "bank/assets/presenter-russian-male/front.mp4"
+    },
+    "rules": [
+     "strong Russian accent is the character's signature \u2014 every line, no drifting toward neutral",
+     "speaks natively in his own generated clips until a verified TTS voice is cast \u2014 never dub him with a non-accented voice"
+    ]
+   },
+   "status": "banked 2026-12-07 at Mark's direction \u2014 character defined, voice casting TO CONFIRM, avatar TO CAST"
   }
  ]
 }
