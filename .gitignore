@@ -20,6 +20,9 @@ venv/
 *.srt
 examples/clips/
 examples/audio/
+bank/bank.db
+bank/bank.db-*
+bank/check-frames/
 
 # OS / editors
 .DS_Store

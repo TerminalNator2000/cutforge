@@ -1,0 +1,41 @@
+{
+  "template": "training",
+  "title": "Workspace Permissions & Verification Walkthrough",
+  "prompt": "Walk new engineers through setting up an isolated project profile, checking read-write permissions before saving shared configuration, and running the built-in verification suite.",
+  "provider": "gemini",
+  "audience": "Junior and mid-level software engineers onboarding to the CLI workflow",
+  "target_minutes": 1.5,
+  "voice": {
+    "name": "studio_instructor_f1",
+    "gender": "female",
+    "speed": 100
+  },
+  "presenter": {
+    "kind": "presenter",
+    "gender": "female"
+  },
+  "sources": [
+    {
+      "kind": "screen_recording",
+      "path": "assets/setup_walkthrough.mp4",
+      "note": "Screen capture showing profile selection and workspace toolbar"
+    },
+    {
+      "kind": "screenshot",
+      "path": "assets/permissions_panel.png",
+      "note": "Annotated screenshot of the validation and permissions dialog"
+    },
+    {
+      "kind": "screen_recording",
+      "path": "assets/verify_run.mp4",
+      "note": "Terminal capture showing verification command passing cleanly"
+    }
+  ],
+  "canvas": {
+    "width": 1280,
+    "height": 720
+  },
+  "output": {
+    "size_cap_mb": 98
+  }
+}

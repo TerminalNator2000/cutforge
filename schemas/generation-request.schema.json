@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cutforge.local/schemas/generation-request.schema.json",
+  "title": "CutForge Generation Request",
+  "type": "object",
+  "required": ["template", "title", "prompt"],
+  "additionalProperties": true,
+  "not": { "required": ["duration"] },
+  "properties": {
+    "template": {
+      "type": "string",
+      "enum": ["training", "behind-the-mask", "short", "reel"]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prompt": {
+      "type": "string",
+      "minLength": 1
+    },
+    "provider": {
+      "type": "string",
+      "enum": ["gemini", "claude", "mock"],
+      "default": "gemini"
+    },
+    "audience": {
+      "type": "string"
+    },
+    "target_minutes": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "presenter_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Locked Voice & Avatar Bank character id resolved strictly from bank/bank.db."
+    },
+    "voice": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "gender": { "type": ["string", "null"], "enum": ["male", "female", "neutral", null] },
+        "speed": { "type": "number", "exclusiveMinimum": 0, "default": 100 }
+      }
+    },
+    "presenter": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["none", "masked_host", "female_defender", "presenter"],
+          "default": "none"
+        },
+        "gender": { "type": ["string", "null"], "enum": ["male", "female", "neutral", null] }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind"],
+        "anyOf": [{ "required": ["path"] }, { "required": ["url"] }],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["screen_recording", "screenshot", "doc", "url", "clip", "audio"]
+          },
+          "path": { "type": "string", "minLength": 1 },
+          "url": { "type": "string", "minLength": 1 },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "canvas": {
+      "type": "object",
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "output": {
+      "type": "object",
+      "properties": {
+        "size_cap_mb": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "tts_cmd": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

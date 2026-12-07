@@ -1,0 +1,36 @@
+{
+  "template": "behind-the-mask",
+  "title": "Behind the Mask — Daily Briefing Edition",
+  "prompt": "Cover today's exploited edge-router advisory from CISA, a joint utility credential warning, overnight regional grid disruption, an offshore Pacific M5.8 earthquake, and volunteer solar mesh-radio repeaters.",
+  "provider": "gemini",
+  "audience": "Security practitioners and informed general viewers",
+  "target_minutes": 2.0,
+  "voice": {
+    "name": "avocado_v2:qvd_02331",
+    "gender": "male",
+    "speed": 100
+  },
+  "presenter": {
+    "kind": "masked_host",
+    "gender": "male"
+  },
+  "sources": [
+    {
+      "kind": "clip",
+      "path": "assets/host_studio.mp4",
+      "note": "10s composed masked-host studio clip"
+    },
+    {
+      "kind": "clip",
+      "path": "assets/editorial_globe.mp4",
+      "note": "10s dark editorial globe rotation clip"
+    }
+  ],
+  "canvas": {
+    "width": 1280,
+    "height": 720
+  },
+  "output": {
+    "size_cap_mb": 98
+  }
+}

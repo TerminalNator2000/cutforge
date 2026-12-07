@@ -241,3 +241,64 @@ def render_card_png(
     img.save(tmp_path, format="PNG")
     os.replace(tmp_path, out_path)
     return out_path
+
+
+def render_full_card_still(
+    lines: Sequence[str],
+    theme: str,
+    out_path: Path,
+    *,
+    subtitle: str | None = None,
+    badge: str | None = None,
+    canvas_width: int = 1280,
+    canvas_height: int = 720,
+    fonts: ResolvedFonts | None = None,
+) -> Path:
+    """Render a full-frame title_card or headline_card still PNG using the PIL card renderer."""
+    if theme not in THEMES:
+        raise ValueError(f"Unknown theme: {theme!r}")
+
+    resolved = fonts or resolve_fonts()
+    accent_rgb = hex_to_rgb(THEMES[theme])
+
+    # Dark themed studio backdrop with subtle accent top/bottom bars
+    canvas = Image.new("RGBA", (canvas_width, canvas_height), (12, 16, 24, 255))
+    draw = ImageDraw.Draw(canvas)
+    bar_h = max(4, int(round(canvas_height * 0.008)))
+    draw.rectangle([0, 0, canvas_width - 1, bar_h - 1], fill=(*accent_rgb, 255))
+    draw.rectangle([0, canvas_height - bar_h, canvas_width - 1, canvas_height - 1], fill=(*accent_rgb, 180))
+
+    # Build centered hero card using render_card_png
+    card_lines: list[str] = []
+    if badge and badge.strip():
+        card_lines.append(badge.strip())
+    card_lines.extend(ln.strip() for ln in lines if ln and ln.strip())
+    if subtitle and subtitle.strip():
+        card_lines.append(subtitle.strip())
+    if not card_lines:
+        card_lines = ["CUTFORGE"]
+
+    tmp_card = Path(f"{out_path}.card.tmp.png")
+    try:
+        render_card_png(
+            CardSpec(start=0.0, end=1.0, lines=tuple(card_lines)),
+            theme,
+            tmp_card,
+            canvas_width=canvas_width,
+            canvas_height=canvas_height,
+            fonts=resolved,
+        )
+        with Image.open(tmp_card) as card_img:
+            card_rgba = card_img.convert("RGBA")
+            px = max(0, (canvas_width - card_rgba.width) // 2)
+            py = max(0, (canvas_height - card_rgba.height) // 2)
+            canvas.alpha_composite(card_rgba, dest=(px, py))
+    finally:
+        tmp_card.unlink(missing_ok=True)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = Path(f"{out_path}.tmp.png")
+    canvas.convert("RGB").save(tmp_out, format="PNG")
+    os.replace(tmp_out, out_path)
+    return out_path
+

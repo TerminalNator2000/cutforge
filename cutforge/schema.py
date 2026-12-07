@@ -629,8 +629,9 @@ def load_project(
         issues.append(ValidationIssue("error", "project.tts_cmd", "'tts_cmd' must be a non-empty string."))
         tts_cmd = DEFAULT_TTS_CMD
 
-    # Project-level voice (v1.2): segments without an explicit voice inherit this.
-    # Absent project voice keeps today's per-segment behaviour unchanged.
+    # Project-level voice (v1.2, restored in v2.2): segments without an explicit
+    # voice inherit this. Absent project voice keeps the per-segment behaviour
+    # unchanged.
     project_voice = _parse_voice_spec(raw.get("voice"), "project.voice", issues)
 
     width = raw.get("width", DEFAULT_WIDTH)
@@ -1036,9 +1037,10 @@ def load_project(
             )
         )
 
-    # Project-level voice consistency (v1.2): warn — never silently — when one
-    # project mixes narration voices across its TTS segments, or mixes narration
-    # sources, so a voice or pacing drift is visible at `check` time.
+    # Project-level voice consistency (v1.2, restored in v2.2): warn — never
+    # silently — when one project mixes narration voices across its TTS
+    # segments, or mixes narration sources, so a voice or pacing drift is
+    # visible at `check` time.
     tts_voices: dict[str, VoiceSpec] = {}
     source_kinds: dict[str, list[str]] = {}
     for seg in parsed_segments:
