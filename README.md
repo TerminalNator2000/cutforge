@@ -1,4 +1,4 @@
-# CutForge Video Studio (v2.2)
+# CutForge Video Studio (v2.3)
 
 A local, CLI-first, deterministic **generative + assembly** video studio with a SQLite-backed **Voice & Avatar Bank / Character Registry**.
 
@@ -133,6 +133,35 @@ python3 -m cutforge bank import bank/bank.json [--update]
 - **Canon gate:** Registering a character with lane `behind-the-mask` via `add-character` requires explicit `--canon` (or `"canon": true`). Show canon is deliberate, never a default.
 - **Pair lock:** Generation requests name `"presenter_id"` instead of raw voice + presenter. Specifying a conflicting raw `voice` or `presenter` alongside `presenter_id` fails immediately. `compile` re-checks the DB record before writing `project.json`.
 - **Fallback approval discipline:** If a character's primary voice is unreachable during `bank check` or generation, a fallback voice may be used **only** if both `approved_by` and `approved_on` are recorded and its `scope` covers the lane. Unapproved fallbacks are inert data; if no approved fallback is reachable, generation holds (non-zero exit, nothing rendered).
+
+## Capture — Webcam Recording (v2.3)
+
+Record a presenter take without leaving CutForge. The Capture module records from the computer's own webcam and microphone and lands the take inside the current project as ordinary media, ready to edit.
+
+```bash
+# List cameras and microphones (numbered, platform-native enumeration)
+python3 -m cutforge capture --list-devices
+
+# Record into a project (takes land in the project's clips folder)
+python3 -m cutforge capture --project project.json [--camera N] [--mic N] [--duration 30] [--countdown 3]
+
+# No webcam handy? Exercise the whole path with a synthetic camera + tone
+python3 -m cutforge capture --project project.json --test-source --duration 5
+```
+
+- **Takes, not overwrites:** recordings are named `take-001.mp4`, `take-002.mp4`, … and an existing take is never overwritten. Output is MP4 (H.264 + AAC) at the camera's native aspect — Capture never crops or reframes; framing belongs to the editor's visual treatments.
+- **Presenter-take workflow:** a take is a normal segment visual source, and the take's own recorded audio can serve as that segment's `narration_audio` — record yourself saying the line, and picture and voice arrive together. The build report records capture provenance (source file, devices, actual resolution/fps).
+- **Honest fallbacks:** if the camera cannot do the requested resolution/fps, Capture records its best available and reports what was actually recorded. An interrupted take still finalizes to a playable file, or fails loudly — never a silent half-file.
+- **Recording discipline:** Capture records only when the user runs it. There is no background, scheduled, or triggered recording mode.
+
+### The Record Button — Capture Screen (v2.3.1)
+
+The Capture screen brings the same engine into the local UI — one recording implementation, two front doors:
+
+- **Live preview** of the selected camera before recording, with a microphone level meter, plus camera/mic pickers fed by the same device enumeration as `--list-devices`.
+- **One Record button:** click, optional 3-2-1 countdown, recording indicator and elapsed timer for the whole take, click again to stop and finalize.
+- **Take list in the project:** every take with duration, resolution, and thumbnail, with Keep / Retake (the old take is flagged superseded, never silently deleted) / Delete (confirmation required). Kept takes drop straight into segments.
+- Leaving the Capture view mid-take stops and finalizes the take. Everything stays on the user's machine — no upload, no cloud.
 
 ## Assembly CLI Commands (v1 / v1.1, unchanged)
 
