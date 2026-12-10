@@ -302,3 +302,169 @@ def render_full_card_still(
     os.replace(tmp_out, out_path)
     return out_path
 
+
+def render_slide_card_still(
+    title: str,
+    bullets: Sequence[str],
+    theme: str,
+    out_path: Path,
+    *,
+    chapter_label: str | None = None,
+    canvas_width: int = 1280,
+    canvas_height: int = 720,
+    fonts: ResolvedFonts | None = None,
+) -> Path:
+    """Render a full-frame structured presentation slide still PNG for long-form prompt videos."""
+    if theme not in THEMES:
+        raise ValueError(f"Unknown theme: {theme!r}")
+
+    resolved = fonts or resolve_fonts()
+    accent_rgb = hex_to_rgb(THEMES[theme])
+    tint_rgba = light_tint(accent_rgb, white_mix=0.72)
+
+    canvas = Image.new("RGBA", (canvas_width, canvas_height), (11, 16, 25, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    # Subtle architectural grid accents + left studio rail
+    grid_rgba = (*accent_rgb, 18)
+    step = max(64, canvas_width // 16)
+    for gx in range(step, canvas_width, step):
+        draw.line([(gx, 0), (gx, canvas_height)], fill=grid_rgba, width=1)
+    for gy in range(step, canvas_height, step):
+        draw.line([(0, gy), (canvas_width, gy)], fill=grid_rgba, width=1)
+
+    rail_w = max(8, int(round(canvas_width * 0.01)))
+    draw.rectangle([0, 0, rail_w - 1, canvas_height - 1], fill=(*accent_rgb, 255))
+
+    pad_x = max(56, int(round(canvas_width * 0.075)))
+    pad_y = max(48, int(round(canvas_height * 0.09)))
+    content_w = canvas_width - pad_x * 2
+
+    scale = max(0.75, min(canvas_width, canvas_height) / 720.0)
+    kicker_font = ImageFont.truetype(str(resolved.bold_path), max(16, int(round(20 * scale))))
+    title_font = ImageFont.truetype(str(resolved.bold_path), max(28, int(round(44 * scale))))
+    bullet_font = ImageFont.truetype(str(resolved.regular_path), max(20, int(round(28 * scale))))
+
+    cursor_y = pad_y
+    if chapter_label and chapter_label.strip():
+        draw.text((pad_x, cursor_y), chapter_label.strip().upper(), font=kicker_font, fill=(*accent_rgb, 255))
+        _, kh = _measure_text(draw, chapter_label.strip().upper(), kicker_font)
+        cursor_y += kh + int(round(16 * scale))
+
+    # Headline
+    for line in _wrap_line(draw, title.strip() or "CUTFORGE STUDIO", title_font, content_w)[:3]:
+        draw.text((pad_x, cursor_y), line, font=title_font, fill=(246, 250, 255, 255))
+        _, lh = _measure_text(draw, line, title_font)
+        cursor_y += lh + int(round(8 * scale))
+
+    # Divider accent bar
+    cursor_y += int(round(12 * scale))
+    div_w = min(content_w, int(round(canvas_width * 0.28)))
+    draw.rectangle([pad_x, cursor_y, pad_x + div_w, cursor_y + max(3, int(round(4 * scale)))], fill=(*accent_rgb, 230))
+    cursor_y += int(round(30 * scale))
+
+    # Structured bullet panel
+    clean_bullets = [b.strip() for b in bullets if b and b.strip()][:5]
+    if clean_bullets:
+        panel_x0 = pad_x - 16
+        panel_y0 = cursor_y - 14
+        panel_x1 = canvas_width - pad_x + 16
+        panel_y1 = min(canvas_height - pad_y, panel_y0 + int(round((len(clean_bullets) * 86 + 32) * scale)))
+        draw.rounded_rectangle(
+            [panel_x0, panel_y0, panel_x1, panel_y1],
+            radius=14,
+            fill=(18, 25, 38, 225),
+            outline=(*accent_rgb, 95),
+            width=2,
+        )
+        bullet_indent = int(round(32 * scale))
+        for b_text in clean_bullets:
+            if cursor_y > canvas_height - pad_y - 36:
+                break
+            wrapped = _wrap_line(draw, b_text, bullet_font, content_w - bullet_indent - 12)[:2]
+            dot_r = max(5, int(round(6 * scale)))
+            draw.ellipse(
+                [pad_x + 2, cursor_y + int(round(10 * scale)), pad_x + 2 + dot_r * 2, cursor_y + int(round(10 * scale)) + dot_r * 2],
+                fill=(*accent_rgb, 255),
+            )
+            for wl in wrapped:
+                draw.text((pad_x + bullet_indent, cursor_y), wl, font=bullet_font, fill=tint_rgba)
+                _, bh = _measure_text(draw, wl, bullet_font)
+                cursor_y += bh + int(round(6 * scale))
+            cursor_y += int(round(14 * scale))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = Path(f"{out_path}.tmp.png")
+    canvas.convert("RGB").save(tmp_out, format="PNG")
+    os.replace(tmp_out, out_path)
+    return out_path
+
+
+def render_callout_card_still(
+    headline: str,
+    detail: str | None,
+    theme: str,
+    out_path: Path,
+    *,
+    kicker: str = "KEY TAKEAWAY",
+    canvas_width: int = 1280,
+    canvas_height: int = 720,
+    fonts: ResolvedFonts | None = None,
+) -> Path:
+    """Render a high-impact focal callout card still PNG for long-form chapter transitions."""
+    if theme not in THEMES:
+        raise ValueError(f"Unknown theme: {theme!r}")
+
+    resolved = fonts or resolve_fonts()
+    accent_rgb = hex_to_rgb(THEMES[theme])
+    tint_rgba = light_tint(accent_rgb, white_mix=0.70)
+
+    canvas = Image.new("RGBA", (canvas_width, canvas_height), (10, 14, 22, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    margin_x = max(72, int(round(canvas_width * 0.10)))
+    margin_y = max(72, int(round(canvas_height * 0.16)))
+    draw.rounded_rectangle(
+        [margin_x, margin_y, canvas_width - margin_x, canvas_height - margin_y],
+        radius=18,
+        fill=(18, 24, 36, 245),
+        outline=(*accent_rgb, 235),
+        width=3,
+    )
+    draw.rectangle(
+        [margin_x + 3, margin_y + 24, margin_x + 11, canvas_height - margin_y - 24],
+        fill=(*accent_rgb, 255),
+    )
+
+    scale = max(0.75, min(canvas_width, canvas_height) / 720.0)
+    kicker_font = ImageFont.truetype(str(resolved.bold_path), max(16, int(round(20 * scale))))
+    head_font = ImageFont.truetype(str(resolved.bold_path), max(28, int(round(42 * scale))))
+    sub_font = ImageFont.truetype(str(resolved.regular_path), max(20, int(round(26 * scale))))
+
+    inner_x = margin_x + int(round(42 * scale))
+    inner_w = (canvas_width - margin_x - int(round(36 * scale))) - inner_x
+    cy = margin_y + int(round(44 * scale))
+
+    draw.text((inner_x, cy), kicker.upper(), font=kicker_font, fill=(*accent_rgb, 255))
+    _, kh = _measure_text(draw, kicker.upper(), kicker_font)
+    cy += kh + int(round(20 * scale))
+
+    for wl in _wrap_line(draw, headline.strip() or "CUTFORGE", head_font, inner_w)[:3]:
+        draw.text((inner_x, cy), wl, font=head_font, fill=(248, 251, 255, 255))
+        _, lh = _measure_text(draw, wl, head_font)
+        cy += lh + int(round(10 * scale))
+
+    if detail and detail.strip():
+        cy += int(round(14 * scale))
+        for wl in _wrap_line(draw, detail.strip(), sub_font, inner_w)[:3]:
+            draw.text((inner_x, cy), wl, font=sub_font, fill=tint_rgba)
+            _, sh = _measure_text(draw, wl, sub_font)
+            cy += sh + int(round(8 * scale))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = Path(f"{out_path}.tmp.png")
+    canvas.convert("RGB").save(tmp_out, format="PNG")
+    os.replace(tmp_out, out_path)
+    return out_path
+
+

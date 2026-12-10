@@ -25,6 +25,7 @@ class SegmentReportEntry:
     visual_treatment: str = "none"
     capture_provenance: dict[str, Any] | None = None
     composite: dict[str, Any] | None = None
+    speaking_geometry: dict[str, Any] | None = None
 
 
 @dataclass
@@ -49,12 +50,20 @@ class BuildReport:
     segments: list[SegmentReportEntry]
     frame_check_paths: list[str]
     warnings: list[str]
+    movie_report: dict[str, Any] | None = None
+    generation: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         for seg in data.get("segments", []):
             if seg.get("composite") is None:
                 seg.pop("composite", None)
+            if seg.get("speaking_geometry") is None:
+                seg.pop("speaking_geometry", None)
+        if data.get("movie_report") is None:
+            data.pop("movie_report", None)
+        if data.get("generation") is None:
+            data.pop("generation", None)
         return data
 
 
@@ -74,6 +83,11 @@ def format_human_report(report: BuildReport) -> str:
         f"Tool version:    {report.tool_version}",
         f"Planned runtime: {report.planned_duration_seconds:.2f}s",
     ]
+    if report.generation:
+        g_prov = report.generation.get("provider", "unknown")
+        g_mod = report.generation.get("model", "unknown")
+        g_tag = " [MOCK]" if report.generation.get("is_mock") or str(g_prov).lower() == "mock" else ""
+        lines.append(f"LLM Provider:    {g_prov} / {g_mod}{g_tag}")
     if report.partial_only:
         lines.append(f"Partial build:   --only {','.join(report.partial_only)} (master assembly skipped)")
     else:
@@ -131,6 +145,54 @@ def format_human_report(report: BuildReport) -> str:
                 f"despill={str(key.get('despill')).lower()} | "
                 f"placement={place.get('anchor')} scale={place.get('scale')}"
             )
+
+    speaking_segs = [seg for seg in report.segments if seg.speaking_geometry]
+    if speaking_segs:
+        lines.append("")
+        lines.append(f"Speaking Geometry — Plate-Measured ({len(speaking_segs)} segment(s)):")
+        for seg in speaking_segs:
+            sg = seg.speaking_geometry or {}
+            lines.append(
+                f"  - {seg.id}: method={sg.get('measurement_method')} | mode={sg.get('animation_mode')} | "
+                f"mouth_box={sg.get('measured_mouth_box')} | lip_line_y={sg.get('lip_line_y')} | "
+                f"jaw_pivot_y={sg.get('jaw_pivot_y')} | hw_zone_top_y={sg.get('jaw_hardware_zone_top_y')} | "
+                f"mouth_is_open={sg.get('mouth_is_open')} | hw_max_disp={sg.get('hardware_zone_max_displacement_px')}px"
+            )
+
+    if report.movie_report:
+        mr = report.movie_report
+        lines.append("")
+        lines.append("Movie Report (Prompt-to-Movie):")
+        lines.append(f"  Tier / Tone:     {mr.get('tier', 'n/a')} | {mr.get('tone', 'n/a')}")
+        est = mr.get("plan_estimate") or mr.get("estimate") or {}
+        act = mr.get("actuals") or {}
+        lines.append(
+            f"  Plan Estimate:   {est.get('scene_count', 0)} scene(s), {est.get('shot_count', 0)} shot(s) "
+            f"({est.get('motion_shot_count', 0)} motion, {est.get('still_shot_count', 0)} still, "
+            f"{est.get('speaking_shot_count', 0)} speaking)"
+        )
+        lines.append(
+            f"  Build Actuals:   {act.get('total_segments', act.get('total_segment_count', 0))} segment(s) "
+            f"({act.get('motion_shot_count', 0)} motion, {act.get('still_fallback_count', 0)} still-fallback, "
+            f"{act.get('speaking_shot_count', 0)} speaking)"
+        )
+        fbs = mr.get("still_fallbacks") or []
+        lines.append(f"  Still Fallbacks: {len(fbs)}")
+        for fb in fbs:
+            lines.append(
+                f"    - scene={fb.get('scene_id')} shot={fb.get('shot_id')} "
+                f"(segment={fb.get('segment_id')}): {fb.get('reason')}"
+            )
+        uv = mr.get("uncast_or_voice_only") or []
+        if uv:
+            lines.append(f"  Voice-Only / Uncast ({len(uv)}):")
+            for item in uv:
+                cid = item.get("character_id", item.get("id"))
+                lines.append(f"    - {cid} ({item.get('name')}): {item.get('casting_status')}")
+        stages = mr.get("stages") or {}
+        if stages:
+            stage_str = ", ".join(f"{k}={v}" for k, v in stages.items())
+            lines.append(f"  Stage Status:    {stage_str}")
 
     if report.frame_check_paths:
         lines.append("")

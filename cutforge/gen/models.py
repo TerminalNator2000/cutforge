@@ -12,9 +12,21 @@ from typing import Any, Sequence
 from ..schema import THEMES
 
 
-VALID_TEMPLATES: tuple[str, ...] = ("training", "behind-the-mask", "short", "reel")
-VALID_PROVIDERS: tuple[str, ...] = ("gemini", "claude", "mock")
+VALID_TEMPLATES: tuple[str, ...] = ("training", "behind-the-mask", "short", "reel", "longform")
+VALID_PROVIDERS: tuple[str, ...] = (
+    "ollama",
+    "lmstudio",
+    "amd-cloud",
+    "google-cloud",
+    "gemini",
+    "claude",
+    "openai",
+    "muse",
+    "mock",
+)
 DEFAULT_PROVIDER = "gemini"
+VALID_VISUAL_GEN_MODES: tuple[str, ...] = ("local", "comfyui", "gemini")
+BASELINE_LONGFORM_MINUTES = 30.0
 
 VALID_PRESENTER_KINDS: tuple[str, ...] = ("none", "masked_host", "female_defender", "presenter")
 VALID_GENDERS: tuple[str, ...] = ("male", "female", "neutral")
@@ -25,14 +37,18 @@ VALID_SOURCE_KINDS: tuple[str, ...] = (
     "url",
     "clip",
     "audio",
+    "webcam",
 )
 VALID_VISUAL_KINDS: tuple[str, ...] = (
     "screen_recording",
     "screenshot",
     "host_clip",
+    "webcam_clip",
     "globe",
     "headline_card",
     "title_card",
+    "slide_card",
+    "callout_card",
     "broll",
     "still",
 )
@@ -43,6 +59,7 @@ DEFAULT_TARGET_MINUTES: dict[str, float] = {
     "behind-the-mask": 5.0,
     "short": 0.75,
     "reel": 0.5,
+    "longform": 15.0,
 }
 
 SECRET_ENV_VARS: tuple[str, ...] = (
@@ -50,6 +67,11 @@ SECRET_ENV_VARS: tuple[str, ...] = (
     "GOOGLE_API_KEY",
     "GEMINI_ACCESS_TOKEN",
     "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "MUSE_API_KEY",
+    "AMD_CLOUD_API_KEY",
+    "GOOGLE_CLOUD_API_KEY",
+    "VERTEX_API_KEY",
 )
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
@@ -76,7 +98,7 @@ def _is_number(val: Any) -> bool:
 
 
 def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Replace any configured API key / token value (raw or URL-encoded) with [REDACTED]."""
+    """Replace any configured API key / token value (env or Settings, raw or URL-encoded) with [REDACTED]."""
     if not text:
         return text
     secrets: list[str] = []
@@ -84,6 +106,12 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
         val = os.environ.get(env_name, "")
         if val:
             secrets.append(val)
+    try:
+        from ..provider_config import all_stored_secret_values
+
+        secrets.extend(all_stored_secret_values())
+    except Exception:
+        pass
     for extra in extra_secrets:
         if extra:
             secrets.append(extra)
@@ -157,6 +185,8 @@ class GenerationRequest:
     canvas_height: int
     size_cap_mb: float
     presenter_id: str | None = None
+    webcam_clips: tuple[str, ...] = ()
+    visual_gen: str = "local"
     raw_voice_provided: bool = False
     raw_presenter_provided: bool = False
     tts_cmd: str | None = None
@@ -181,6 +211,8 @@ class GenerationRequest:
                 "audience": self.audience,
                 "target_minutes": self.target_minutes,
                 **({"presenter_id": self.presenter_id} if self.presenter_id else {}),
+                **({"webcam_clips": list(self.webcam_clips)} if self.webcam_clips else {}),
+                **({"visual_gen": self.visual_gen} if self.visual_gen != "local" else {}),
                 "voice": {
                     "name": self.voice.name,
                     "gender": self.voice.gender,
@@ -243,6 +275,8 @@ def parse_generation_request(
         prompt_val = prompt.strip()
 
     provider = provider_override if provider_override is not None else raw.get("provider", DEFAULT_PROVIDER)
+    if isinstance(provider, str) and provider.strip().lower() == "chatgpt":
+        provider = "openai"
     if not isinstance(provider, str) or provider not in VALID_PROVIDERS:
         errors.append(f"Invalid 'provider' {provider!r}; expected one of: {', '.join(VALID_PROVIDERS)}.")
         provider_val = DEFAULT_PROVIDER
@@ -262,6 +296,32 @@ def parse_generation_request(
         target_minutes = DEFAULT_TARGET_MINUTES.get(template_val, 3.0)
     else:
         target_minutes = float(raw_target)
+
+    raw_visual_gen = raw.get("visual_gen", "local")
+    if raw_visual_gen is None:
+        raw_visual_gen = "local"
+    if not isinstance(raw_visual_gen, str) or raw_visual_gen.strip().lower() not in VALID_VISUAL_GEN_MODES:
+        errors.append(
+            f"Invalid 'visual_gen' {raw_visual_gen!r}; expected one of: {', '.join(VALID_VISUAL_GEN_MODES)}."
+        )
+        visual_gen = "local"
+    else:
+        visual_gen = raw_visual_gen.strip().lower()
+
+    # Optional explicit webcam_clips list (also merged with any sources[kind=='webcam'])
+    parsed_webcam_clips: list[str] = []
+    raw_wc = raw.get("webcam_clips")
+    if raw_wc is not None:
+        if isinstance(raw_wc, str) and raw_wc.strip():
+            parsed_webcam_clips.append(raw_wc.strip())
+        elif isinstance(raw_wc, list):
+            for idx_wc, item in enumerate(raw_wc):
+                if not isinstance(item, str) or not item.strip():
+                    errors.append(f"webcam_clips[{idx_wc}] must be a non-empty file path string.")
+                else:
+                    parsed_webcam_clips.append(item.strip())
+        else:
+            errors.append("'webcam_clips' must be an array of file path strings (or a single path string).")
 
     # Optional presenter_id (Voice & Avatar Bank pair lock)
     raw_pid = raw.get("presenter_id")
@@ -382,14 +442,15 @@ def parse_generation_request(
     if template_val == "short" and (canvas_w != 1080 or canvas_h != 1920):
         errors.append(f"'short' template requires vertical 1080x1920 canvas (got {canvas_w}x{canvas_h}).")
 
-    # Output
+    # Output (auto-scale default size cap for multi-hour videos when not explicitly set)
+    default_cap_mb = max(98.0, round(target_minutes * 8.0, 1)) if (template_val == "longform" and target_minutes > 30.0) else 98.0
     raw_output = raw.get("output")
-    size_cap_mb = 98.0
+    size_cap_mb = default_cap_mb
     if raw_output is not None:
         if not isinstance(raw_output, dict):
             errors.append("'output' must be an object.")
         else:
-            sc = raw_output.get("size_cap_mb", 98.0)
+            sc = raw_output.get("size_cap_mb", default_cap_mb)
             if not _is_number(sc) or float(sc) <= 0:
                 errors.append("'output.size_cap_mb' must be a positive number.")
             else:
@@ -399,6 +460,11 @@ def parse_generation_request(
     if tts_cmd is not None and (not isinstance(tts_cmd, str) or not tts_cmd.strip()):
         errors.append("'tts_cmd' must be a non-empty string if provided.")
         tts_cmd = None
+
+    # Merge any sources with kind == "webcam" into webcam_clips
+    for src_item in parsed_sources:
+        if src_item.kind == "webcam" and src_item.path and src_item.path not in parsed_webcam_clips:
+            parsed_webcam_clips.append(src_item.path)
 
     if errors:
         raise RequestValidationError("Generation request validation failed:\n  - " + "\n  - ".join(errors))
@@ -417,6 +483,8 @@ def parse_generation_request(
         canvas_height=canvas_h,
         size_cap_mb=size_cap_mb,
         presenter_id=presenter_id,
+        webcam_clips=tuple(parsed_webcam_clips),
+        visual_gen=visual_gen,
         raw_voice_provided=raw_voice_provided,
         raw_presenter_provided=raw_presenter_provided,
         tts_cmd=tts_cmd,
@@ -484,6 +552,8 @@ def apply_bank_presenter(request: GenerationRequest, resolved: Any) -> Generatio
         canvas_height=request.canvas_height,
         size_cap_mb=request.size_cap_mb,
         presenter_id=char.id,
+        webcam_clips=request.webcam_clips,
+        visual_gen=request.visual_gen,
         raw_voice_provided=False,
         raw_presenter_provided=False,
         tts_cmd=request.tts_cmd,
@@ -522,6 +592,7 @@ class PlanValidationResult:
 def validate_script_plan(plan: Any, request: GenerationRequest) -> PlanValidationResult:
     """Hand-rolled stdlib validation of the Script Plan JSON + template-specific rules."""
     from .rules_btm import validate_btm_plan, validate_reel_plan, validate_short_plan
+    from .rules_longform import validate_longform_plan
     from .rules_training import validate_training_plan
 
     errors: list[str] = []
@@ -781,6 +852,8 @@ def validate_script_plan(plan: Any, request: GenerationRequest) -> PlanValidatio
             t_errs, t_warns = validate_btm_plan(plan, request)
         elif request.template == "short":
             t_errs, t_warns = validate_short_plan(plan, request)
+        elif request.template == "longform":
+            t_errs, t_warns = validate_longform_plan(plan, request)
         else:
             t_errs, t_warns = validate_reel_plan(plan, request)
         errors.extend(t_errs)

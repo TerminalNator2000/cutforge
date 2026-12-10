@@ -11,7 +11,8 @@ from typing import Any
 
 from .. import __version__
 from ..bank import ResolvedPresenter, resolve_presenter_from_db
-from ..cards import render_full_card_still, resolve_fonts
+from ..cards import render_callout_card_still, render_full_card_still, render_slide_card_still, resolve_fonts
+from ..media import FFmpegError, probe_media
 from ..narration import prepare_segment_narration
 from ..schema import DEFAULT_GAP_SECONDS, THEMES, get_project_paths, load_project
 from .models import (
@@ -24,7 +25,10 @@ from .models import (
     redact_structure,
     validate_script_plan,
 )
+from .rules_longform import longform_theme_for_segment
 from .rules_training import training_theme_for_segment
+from .comfyui_gen import generate_comfyui_image
+from .visual_gen import generate_gemini_visual_plate
 from .workflow import GENERATED_VISUAL_KINDS
 
 
@@ -38,6 +42,10 @@ ANTI_LOOP_PRESETS: tuple[dict[str, Any], ...] = (
     {"crop": "tight_left", "zoom": {"mode": "none"}, "speed": 0.85, "mirror": False},
     {"crop": "tight_right", "zoom": {"mode": "push_in", "rate": 0.10}, "speed": 1.0, "mirror": True},
     {"crop": "tight_center", "zoom": {"mode": "pull_out", "rate": 0.10}, "speed": 1.1, "mirror": False},
+    {"crop": "full", "zoom": {"mode": "push_in", "rate": 0.08}, "speed": 1.05, "mirror": True},
+    {"crop": "tight_left", "zoom": {"mode": "pull_out", "rate": 0.09}, "speed": 0.95, "mirror": True},
+    {"crop": "tight_right", "zoom": {"mode": "none"}, "speed": 1.12, "mirror": False},
+    {"crop": "full", "zoom": {"mode": "push_in", "rate": 0.14}, "speed": 0.92, "mirror": False},
 )
 
 
@@ -116,6 +124,8 @@ def _resolve_existing_visual(source_str: str | None, search_dirs: list[Path]) ->
 def _theme_for_segment(plan: dict[str, Any], seg: dict[str, Any]) -> str:
     if plan["template"] == "training":
         return training_theme_for_segment(seg)
+    if plan["template"] == "longform":
+        return longform_theme_for_segment(seg)
     gm = seg.get("globe_marker")
     if isinstance(gm, dict) and gm.get("marker_theme") in THEMES:
         return str(gm["marker_theme"])
@@ -129,7 +139,7 @@ def _theme_for_segment(plan: dict[str, Any], seg: dict[str, Any]) -> str:
 
 
 def _visual_mode_for_kind(kind: str) -> str:
-    if kind in ("screenshot", "still", "title_card", "headline_card"):
+    if kind in ("screenshot", "still", "title_card", "headline_card", "slide_card", "callout_card"):
         return "still"
     if kind == "screen_recording":
         return "stretch"
@@ -227,9 +237,10 @@ def compile_draft(
     resolved_bank: ResolvedPresenter | None = None
     if presenter_id:
         recorded_db = Path(req_data["_bank_db"]) if isinstance(req_data.get("_bank_db"), str) and req_data["_bank_db"] else None
+        bank_lane = "training" if plan["template"] == "longform" else plan["template"]
         resolved_bank = resolve_presenter_from_db(
             presenter_id,
-            lane=plan["template"],
+            lane=bank_lane,
             db_path=db_path or recorded_db,
             search_roots=(orig_req_dir, resolved_draft),
             tts_cmd=effective_tts,
@@ -253,9 +264,14 @@ def compile_draft(
         search_dirs.append(resolved_bank.db_path.parent.parent)
     fonts = resolve_fonts()
 
-    # Track treatments used per visual source path so anti-loop treatments never collide
+    # Track treatments & probed clip durations per visual source path so anti-loop treatments never collide
     used_treatments_by_source: dict[str, set[str]] = {}
     source_start_cursor: dict[str, float] = {}
+    probed_source_durations: dict[str, float] = {}
+    chapter_title_by_id = {ch["id"]: ch["title"] for ch in plan.get("chapters") or [] if isinstance(ch, dict)}
+    use_gemini_plates = request.visual_gen == "gemini"
+    use_comfyui_plates = request.visual_gen == "comfyui"
+    gemini_plated_seg_ids: set[str] = set()
 
     # Step numbering per chapter (for `training`)
     chapter_step_counters: dict[str, list[int]] = {}
@@ -266,7 +282,7 @@ def compile_draft(
 
     compiled_voice_name = resolved_bank.voice_id if resolved_bank is not None else plan["voice"]["name"]
 
-    for seg in plan["segments"]:
+    for seg_idx, seg in enumerate(plan["segments"]):
         sid = seg["id"]
         ch_id = seg["chapter"]
         vis = seg["visual"]
@@ -278,8 +294,41 @@ def compile_draft(
         visual_obj: dict[str, Any]
         vt_obj: dict[str, Any] | None = None
 
-        if v_kind in GENERATED_VISUAL_KINDS:
-            # Render full-frame PIL still using existing cards module
+        # Opt-in AI visual-plate generation (ComfyUI local AI or Gemini) for longform/prompt plates
+        wants_ai_plate = (
+            (use_gemini_plates or use_comfyui_plates)
+            and v_kind in ("slide_card", "broll", "still")
+            and not _resolve_existing_visual(vis.get("source"), search_dirs)
+        )
+
+        if wants_ai_plate:
+            plate_prompt = (vis.get("prompt") or seg.get("on_screen_text") or plan["title"]).strip()
+            if use_comfyui_plates:
+                png_path = generate_comfyui_image(
+                    plate_prompt,
+                    gen_assets_dir,
+                    width=request.canvas_width,
+                    height=request.canvas_height,
+                )
+            else:
+                png_path = generate_gemini_visual_plate(
+                    plate_prompt,
+                    gen_assets_dir,
+                    width=request.canvas_width,
+                    height=request.canvas_height,
+                )
+            rel_png = f"generated_assets/{png_path.name}"
+            visual_obj = {"source": rel_png, "mode": "still"}
+            zoom_mode = "push_in" if (seg_idx % 2 == 0) else "pull_out"
+            vt_obj = {"crop": "full", "zoom": {"mode": zoom_mode, "rate": 0.08}, "speed": 1.0, "mirror": False}
+            asset_status = "gemini_generated"
+            gemini_plated_seg_ids.add(sid)
+        elif v_kind in GENERATED_VISUAL_KINDS or (
+            plan["template"] == "longform"
+            and v_kind in ("broll", "still")
+            and not _resolve_existing_visual(vis.get("source"), search_dirs)
+        ):
+            # Render full-frame PIL visual still (title_card, headline_card, slide_card, callout_card)
             hero_lines: list[str] = []
             if seg.get("cards"):
                 hero_lines = list(seg["cards"][0].get("lines") or [])
@@ -288,36 +337,67 @@ def compile_draft(
             else:
                 hero_lines = [plan["title"]]
 
-            subtitle: str | None = None
-            badge: str | None = None
-            if v_kind == "headline_card":
-                sev = seg.get("severity")
-                badge = f"SEVERITY {sev}/5" if sev is not None else "BREAKING BRIEFING"
-                src_name = vis.get("source_name") or ""
-                src_url = vis.get("source_url") or ""
-                if src_name or src_url:
-                    subtitle = f"Source: {src_name} — {src_url}".strip(" —")
-            elif v_kind == "title_card" and seg.get("on_screen_text") and seg["on_screen_text"] not in hero_lines:
-                subtitle = seg["on_screen_text"]
-
             png_path = gen_assets_dir / f"{sid}_{v_kind}.png"
-            render_full_card_still(
-                hero_lines,
-                theme,
-                png_path,
-                subtitle=subtitle,
-                badge=badge,
-                canvas_width=request.canvas_width,
-                canvas_height=request.canvas_height,
-                fonts=fonts,
-            )
+            if v_kind == "callout_card":
+                c_head = hero_lines[0] if hero_lines else plan["title"]
+                c_detail = " — ".join(hero_lines[1:]) if len(hero_lines) > 1 else seg.get("on_screen_text")
+                render_callout_card_still(
+                    c_head,
+                    c_detail,
+                    theme,
+                    png_path,
+                    kicker=chapter_title_by_id.get(ch_id, "KEY TAKEAWAY"),
+                    canvas_width=request.canvas_width,
+                    canvas_height=request.canvas_height,
+                    fonts=fonts,
+                )
+            elif v_kind in ("slide_card", "broll", "still"):
+                s_title = hero_lines[0] if hero_lines else (seg.get("on_screen_text") or plan["title"])
+                s_bullets = hero_lines[1:] if len(hero_lines) > 1 else ([vis.get("prompt")] if vis.get("prompt") else [])
+                render_slide_card_still(
+                    s_title,
+                    [b for b in s_bullets if b],
+                    theme,
+                    png_path,
+                    chapter_label=chapter_title_by_id.get(ch_id),
+                    canvas_width=request.canvas_width,
+                    canvas_height=request.canvas_height,
+                    fonts=fonts,
+                )
+            else:
+                subtitle: str | None = None
+                badge: str | None = None
+                if v_kind == "headline_card":
+                    sev = seg.get("severity")
+                    badge = f"SEVERITY {sev}/5" if sev is not None else "BREAKING BRIEFING"
+                    src_name = vis.get("source_name") or ""
+                    src_url = vis.get("source_url") or ""
+                    if src_name or src_url:
+                        subtitle = f"Source: {src_name} — {src_url}".strip(" —")
+                elif v_kind == "title_card" and seg.get("on_screen_text") and seg["on_screen_text"] not in hero_lines:
+                    subtitle = seg["on_screen_text"]
+
+                render_full_card_still(
+                    hero_lines,
+                    theme,
+                    png_path,
+                    subtitle=subtitle,
+                    badge=badge,
+                    canvas_width=request.canvas_width,
+                    canvas_height=request.canvas_height,
+                    fonts=fonts,
+                )
             rel_png = f"generated_assets/{png_path.name}"
             visual_obj = {"source": rel_png, "mode": "still"}
-            # Explicit subtle push-in zoom keeps still segments exempt from loop-guard stasis warnings
-            vt_obj = {"crop": "full", "zoom": {"mode": "push_in", "rate": 0.06}, "speed": 1.0, "mirror": False}
+            zoom_mode = "push_in" if (seg_idx % 2 == 0) else "pull_out"
+            zoom_rate = round(0.05 + (seg_idx % 5) * 0.015, 3)
+            vt_obj = {"crop": "full", "zoom": {"mode": zoom_mode, "rate": zoom_rate}, "speed": 1.0, "mirror": False}
             asset_status = "generated"
         else:
-            existing = _resolve_existing_visual(vis.get("source"), search_dirs)
+            raw_src = vis.get("source")
+            if not raw_src and v_kind == "webcam_clip" and request.webcam_clips:
+                raw_src = request.webcam_clips[0]
+            existing = _resolve_existing_visual(raw_src, search_dirs)
             mode = _visual_mode_for_kind(v_kind)
             if existing is not None:
                 try:
@@ -342,12 +422,37 @@ def compile_draft(
                                 candidate = dict(preset)
                                 sig = p_sig
                                 break
+                        else:
+                            # Cycle presets with slight deterministic speed nudges for 15-30 min videos
+                            idx_c = len(used)
+                            base_preset = dict(ANTI_LOOP_PRESETS[idx_c % len(ANTI_LOOP_PRESETS)])
+                            nudge = round(0.88 + ((idx_c % 7) * 0.04), 2)
+                            base_preset["speed"] = nudge
+                            candidate = base_preset
+                            sig = json.dumps(candidate, sort_keys=True)
                     used.add(sig)
                     vt_obj = candidate
+
+                    # Probe actual clip duration once so webcam start offsets always stay safely in-bounds
+                    if src_key not in probed_source_durations:
+                        try:
+                            info = probe_media(existing)
+                            probed_source_durations[src_key] = float(info.duration or 0.0)
+                        except FFmpegError:
+                            probed_source_durations[src_key] = 0.0
+                    clip_dur = probed_source_durations[src_key]
                     start_off = source_start_cursor.get(src_key, 0.0)
-                    if start_off > 0.0:
-                        visual_obj["start"] = round(start_off, 2)
-                    source_start_cursor[src_key] = (start_off + 1.5) % 4.5
+                    if clip_dur > 2.5:
+                        safe_max = max(0.0, clip_dur - 1.5)
+                        start_off = start_off % safe_max if safe_max > 0.5 else 0.0
+                        if start_off > 0.0:
+                            visual_obj["start"] = round(start_off, 2)
+                        step_adv = max(1.5, min(6.0, clip_dur / 6.0))
+                        source_start_cursor[src_key] = (start_off + step_adv) % max(1.5, safe_max)
+                    else:
+                        if start_off > 0.0 and (clip_dur <= 0.0 or start_off < clip_dur - 0.25):
+                            visual_obj["start"] = round(start_off, 2)
+                        source_start_cursor[src_key] = (start_off + 1.5) % 4.5
                 elif mode == "still":
                     vt_obj = {"crop": "full", "zoom": {"mode": "push_in", "rate": 0.08}, "speed": 1.0, "mirror": False}
                 else:
@@ -356,7 +461,7 @@ def compile_draft(
                         vt_obj = parsed_hint
             else:
                 # Never invent a path: leave original declared path (or empty string) and flag asset_missing
-                declared_src = vis.get("source") or ""
+                declared_src = raw_src or ""
                 visual_obj = {"source": declared_src, "mode": mode}
                 asset_missing = True
                 asset_status = "missing"
@@ -375,10 +480,10 @@ def compile_draft(
             step_counter_ref=step_ref,
         )
 
-        # Avoid duplicating identical headline/title card overlay on top of a generated full-frame card
-        if v_kind in GENERATED_VISUAL_KINDS and len(compiled_cards) == 1:
+        # Avoid duplicating identical full-frame card text as a redundant overlay card
+        if v_kind in GENERATED_VISUAL_KINDS and sid not in gemini_plated_seg_ids and len(compiled_cards) == 1:
             purpose = str((seg.get("cards") or [{}])[0].get("purpose", "")).lower()
-            if purpose in ("title", "headline"):
+            if purpose in ("title", "headline", "slide", "callout", "summary"):
                 compiled_cards = []
 
         seg_entry: dict[str, Any] = {
@@ -410,6 +515,20 @@ def compile_draft(
 
     lane = plan["template"]
     gap_seconds = DEFAULT_GAP_SECONDS
+    gen_meta: dict[str, Any] | None = None
+    gen_rep_path = resolved_draft / "generation-report.json"
+    if gen_rep_path.is_file():
+        try:
+            gr = json.loads(gen_rep_path.read_text(encoding="utf-8"))
+            if isinstance(gr, dict) and gr.get("provider"):
+                gen_meta = {
+                    "provider": str(gr.get("provider")),
+                    "model": str(gr.get("model") or "unknown"),
+                    "is_mock": bool(gr.get("is_mock", str(gr.get("provider")).lower() == "mock")),
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+
     project_data: dict[str, Any] = {
         "title": plan["title"],
         "lane": lane,
@@ -426,6 +545,8 @@ def compile_draft(
         },
         "segments": compiled_segments,
     }
+    if gen_meta is not None:
+        project_data["generation"] = gen_meta
     if effective_tts:
         project_data["tts_cmd"] = effective_tts
 
@@ -472,9 +593,9 @@ def compile_draft(
                 duration_seconds=dur,
                 step_counter_ref=step_ref,
             )
-            if v_kind in GENERATED_VISUAL_KINDS and len(refined_cards) == 1:
+            if v_kind in GENERATED_VISUAL_KINDS and seg_spec.id not in gemini_plated_seg_ids and len(refined_cards) == 1:
                 purpose = str((orig_seg.get("cards") or [{}])[0].get("purpose", "")).lower()
-                if purpose in ("title", "headline"):
+                if purpose in ("title", "headline", "slide", "callout", "summary"):
                     refined_cards = []
             project_data["segments"][idx]["cards"] = refined_cards
 
@@ -486,7 +607,7 @@ def compile_draft(
         # Re-save project.json with probe-fitted card windows
         _atomic_write_json(project_path, project_data)
 
-        if plan["template"] == "training":
+        if plan["template"] in ("training", "longform"):
             chapter_lines: list[str] = []
             for ch_idx, ch in enumerate(plan["chapters"]):
                 ch_sids = ch.get("segment_ids") or []

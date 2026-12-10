@@ -11,6 +11,14 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import __version__
+from .bank import (
+    BankError,
+    CharacterRecord,
+    ModelLockError,
+    enforce_designated_model_lock,
+    get_character,
+    resolve_bank_db_path,
+)
 from .cache import compute_segment_cache_key, sha256_file, sha256_json
 from .captions import CaptionSegmentInput, write_srt_with_counts
 from .capture import load_capture_provenance
@@ -44,6 +52,7 @@ from .schema import (
     SegmentSpec,
     ValidationIssue,
     VisualSpec,
+    VisualTreatmentSpec,
     ZoomSpec,
     canonical_treatment_dict,
     check_image_has_alpha,
@@ -52,6 +61,16 @@ from .schema import (
     load_project,
     resolve_crop_box,
     resolve_presenter_placement,
+    safe_filename,
+)
+from .movie_verify import verify_movie_project
+from .speaking import (
+    PaintedCavityError,
+    _load_plate_image,
+    measure_plate_geometry,
+    render_speaking_plate_video,
+    screen_speaking_plate,
+    verify_speaking_motion,
 )
 
 
@@ -81,6 +100,16 @@ class PlannedCompositeLayers:
 
 
 @dataclass(frozen=True)
+class PlannedSpeakingSpec:
+    pair_id: str
+    mouth_box: tuple[float, float, float, float]
+    mode: str  # "plate" | "passthrough" | "frozen"
+    canvas_mouth_box: tuple[float, float, float, float]
+    painted_cavity: bool | None = None
+    measured_geometry: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
 class PlannedSegment:
     spec: SegmentSpec
     visual_path: Path
@@ -91,6 +120,7 @@ class PlannedSegment:
     cache_key: str
     cached_render_path: Path
     composite_layers: PlannedCompositeLayers | None = None
+    speaking: PlannedSpeakingSpec | None = None
 
     @property
     def duration(self) -> float:
@@ -115,6 +145,8 @@ class CheckResult:
     project: ProjectSpec | None
     issues: tuple[ValidationIssue, ...]
     probed_durations: dict[str, float]
+    evidence_paths: tuple[str, ...] = ()
+    screening_results: tuple[dict[str, Any], ...] = ()
 
     @property
     def errors(self) -> list[ValidationIssue]:
@@ -281,7 +313,7 @@ def _validate_composite_probed(
                             f"Composite presenter has no video stream: {cand}. {SOLID_BACKDROP_NOTE}",
                         )
                     )
-                elif pres_info.is_image:
+                elif pres_info.is_image and not (seg.speaking and seg.speaking_mode != "passthrough" and seg.speaking_animate):
                     issues.append(
                         ValidationIssue(
                             "error",
@@ -568,14 +600,123 @@ def loop_guard_issues(
 
     return issues
 
+def _check_model_lock_issue(
+    pair_id: str | None,
+    character_name: str | None,
+    loc: str,
+    project: ProjectSpec,
+    db_path: Path | None,
+) -> ValidationIssue | None:
+    """Enforce the bank's designated-model lock (v2.13) for a selected pair."""
+    if not pair_id:
+        return None
+    try:
+        enforce_designated_model_lock(
+            pair_id,
+            character_name=character_name,
+            db_path=db_path,
+            search_roots=(project.base_dir,),
+        )
+    except ModelLockError as exc:
+        return ValidationIssue("error", loc, str(exc))
+    except BankError:
+        return None
+    return None
+
+
+def _resolve_speaking_pair(
+    seg: SegmentSpec,
+    project: ProjectSpec,
+    db_path: Path | None,
+) -> tuple[CharacterRecord | None, bool, ValidationIssue | None]:
+    """Resolve bank pair for a speaking segment.
+
+    Returns `(record, exempt_mask_frozen, error_issue)`.
+    """
+    if not seg.speaking:
+        return None, False, None
+
+    loc = f"segment '{seg.id}'.speaking"
+    pair_id = seg.presenter_id or project.presenter_id
+    if not pair_id:
+        return (
+            None,
+            False,
+            ValidationIssue(
+                "error",
+                loc,
+                f"Speaking segment '{seg.id}' must specify 'presenter_id' (a banked character pair).",
+            ),
+        )
+
+    try:
+        resolved_db = resolve_bank_db_path(db_path, search_roots=(project.base_dir,), require_exists=True)
+        rec = get_character(pair_id, db_path=resolved_db)
+    except BankError as exc:
+        return (
+            None,
+            False,
+            ValidationIssue(
+                "error",
+                loc,
+                f"Speaking segment '{seg.id}' cannot resolve banked pair '{pair_id}': {exc}",
+            ),
+        )
+
+    if rec.mask_frozen:
+        return rec, True, None
+
+    if rec.mouth_box is None:
+        return (
+            rec,
+            False,
+            ValidationIssue(
+                "error",
+                loc,
+                f"Speaking segment '{seg.id}' references banked pair '{rec.id}' ({rec.name}) which has no mouth_box "
+                f"configured. Set it with `cutforge bank set-mouth-box {rec.id} x,y,w,h` "
+                "(or mark mask_frozen if this host wears a printed mask).",
+            ),
+        )
+    return rec, False, None
+
+
+def _effective_speaking_mode(seg: SegmentSpec, v_info: MediaInfo) -> str:
+    if not seg.speaking_animate:
+        return "frozen"
+    if seg.speaking_mode == "plate":
+        return "plate"
+    if seg.speaking_mode == "passthrough":
+        return "passthrough"
+    return "plate" if (v_info.is_image or seg.visual.mode == "still") else "passthrough"
+
+
+def _map_mouth_box_to_canvas(
+    mouth_box: tuple[float, float, float, float],
+    placement_box: tuple[int, int, int, int] | None,
+    canvas_w: int,
+    canvas_h: int,
+) -> tuple[float, float, float, float]:
+    if placement_box is None or canvas_w <= 0 or canvas_h <= 0:
+        return mouth_box
+    px, py, pw, ph = placement_box
+    rx, ry, rw, rh = mouth_box
+    cx = max(0.0, min(0.99, (px + rx * pw) / float(canvas_w)))
+    cy = max(0.0, min(0.99, (py + ry * ph) / float(canvas_h)))
+    cw = max(0.01, min(1.0 - cx, (rw * pw) / float(canvas_w)))
+    ch = max(0.01, min(1.0 - cy, (rh * ph) / float(canvas_h)))
+    return (round(cx, 6), round(cy, 6), round(cw, 6), round(ch, 6))
+
+
 def check_project(
     project_path: Path,
     *,
     tts_cmd_override: str | None = None,
     gap_override: float | None = None,
     crossfade_override: bool | None = None,
+    db_path: Path | None = None,
 ) -> CheckResult:
-    """Validate schema, files, timings, themes, treatments, fonts, media readability, card windows, and loop-guard.
+    """Validate schema, files, timings, themes, treatments, fonts, media readability, card windows, speaking shots, and loop-guard.
 
     Collects ALL problems rather than stopping at the first error.
     """
@@ -604,15 +745,69 @@ def check_project(
             issues.append(ValidationIssue("error", "fonts", str(exc)))
 
     visual_info_cache: dict[Path, MediaInfo] = {}
+    evidence_paths: list[str] = []
+    screening_results: list[dict[str, Any]] = []
+    evidence_dir = project.base_dir / f"{safe_filename(project.title)}.check_evidence"
+
+    # Designated-model lock check at project level (v2.13)
+    proj_lock_issue = _check_model_lock_issue(
+        project.presenter_id,
+        project.character,
+        "project.presenter_id",
+        project,
+        db_path,
+    )
+    if proj_lock_issue is not None:
+        issues.append(proj_lock_issue)
 
     # Probe existing visuals and narrations to catch corrupt media, bounds violations, and card overflows
     for seg in project.segments:
         loc = f"segment '{seg.id}'"
 
+        # Designated-model lock check at segment level (v2.13)
+        if seg.presenter_id or seg.character:
+            seg_pair_id = seg.presenter_id or project.presenter_id
+            seg_char = seg.character or project.character
+            seg_lock_issue = _check_model_lock_issue(
+                seg_pair_id,
+                seg_char,
+                f"{loc}.presenter_id",
+                project,
+                db_path,
+            )
+            if seg_lock_issue is not None:
+                issues.append(seg_lock_issue)
+
         # Visual media probe (if file exists)
+        seg_v_path: Path | None = None
+        seg_v_info: MediaInfo | None = None
+        seg_placement_box: tuple[int, int, int, int] | None = None
+        comp_cache_payload_chk: dict[str, Any] | None = None
+
         if seg.visual.kind == "composite":
-            comp_issues, *_ = _validate_composite_probed(seg, project, visual_info_cache)
+            (
+                comp_issues,
+                bg_p,
+                bg_i,
+                pres_p,
+                pres_i,
+                fg_p,
+                fg_i,
+                pbox,
+            ) = _validate_composite_probed(seg, project, visual_info_cache)
             issues.extend(comp_issues)
+            seg_v_path = pres_p
+            seg_v_info = pres_i
+            seg_placement_box = pbox
+            if seg.visual.composite is not None and bg_p is not None and pres_p is not None:
+                comp_cache_payload_chk = {
+                    "background_hash": sha256_file(bg_p),
+                    "background_mode": seg.visual.composite.background_mode,
+                    "presenter_hash": sha256_file(pres_p),
+                    "foreground_hash": sha256_file(fg_p) if fg_p is not None else None,
+                    "key": seg.visual.composite.key.to_cache_dict(),
+                    "placement": seg.visual.composite.placement.to_cache_dict(),
+                }
         elif seg.visual.source:
             v_path = seg.visual.resolve_path(project.base_dir).resolve()
             if v_path.exists():
@@ -622,22 +817,29 @@ def check_project(
                         v_info = probe_media(v_path)
                         visual_info_cache[v_path] = v_info
                     issues.extend(_validate_visual_probed(seg, v_info, v_path))
+                    seg_v_path = v_path
+                    seg_v_info = v_info
                 except FFmpegError as exc:
                     issues.append(
                         ValidationIssue("error", f"{loc}.visual", f"Cannot probe visual file {v_path}: {exc}")
                     )
 
-        # Narration probe for card window & loop-guard validation
+        # Narration probe for card window, speaking-shot & loop-guard validation
         seg_dur: float | None = None
+        seg_audio_path: Path | None = None
+        seg_narration_prep: PreparedNarration | None = None
         if seg.narration_audio:
             a_path = seg.resolve_narration_audio(project.base_dir)
             if a_path is not None and a_path.exists():
                 try:
-                    if seg.treatment is not None:
+                    if seg.treatment is not None or seg.speaking:
                         prep = prepare_segment_narration(project, seg, paths.cache_dir)
                         seg_dur = prep.probed_duration
+                        seg_audio_path = prep.wav_path
+                        seg_narration_prep = prep
                     else:
                         seg_dur = probe_duration(a_path)
+                        seg_audio_path = a_path
                     probed_durations[seg.id] = seg_dur
                 except (FFmpegError, VerificationError, FileNotFoundError) as exc:
                     issues.append(
@@ -655,15 +857,18 @@ def check_project(
                     a_path = tf.resolve_audio_path()
                     if a_path.exists():
                         try:
-                            if seg.treatment is not None:
+                            if seg.treatment is not None or seg.speaking:
                                 prep = prepare_segment_narration(project, seg, paths.cache_dir)
                                 seg_dur = prep.probed_duration
+                                seg_audio_path = prep.wav_path
+                                seg_narration_prep = prep
                             else:
                                 # Verify audio probes cleanly, then use exact phrase span for non-rendering check
                                 audio_dur = probe_duration(a_path)
                                 s_start, s_end = tf.span_for_range(seg.phrases[0], seg.phrases[1])
                                 if s_end <= audio_dur + TIMINGS_DURATION_EPSILON:
                                     seg_dur = s_end - s_start
+                                    seg_audio_path = a_path
                             if seg_dur is not None:
                                 probed_durations[seg.id] = seg_dur
                         except (FFmpegError, VerificationError, FileNotFoundError) as exc:
@@ -678,6 +883,8 @@ def check_project(
             try:
                 prep = prepare_segment_narration(project, seg, paths.cache_dir)
                 seg_dur = prep.probed_duration
+                seg_audio_path = prep.wav_path
+                seg_narration_prep = prep
                 probed_durations[seg.id] = seg_dur
             except (TTSError, FFmpegError, VerificationError) as exc:
                 issues.append(
@@ -685,6 +892,143 @@ def check_project(
                         "warning",
                         f"{loc}.narration_text",
                         f"Could not synthesize/probe narration during check ({exc}); card bounds will be checked on build.",
+                    )
+                )
+
+        # Speaking-shot validation & calibrated hard-fail mouth-motion check (v2.7)
+        if seg.speaking:
+            spk_rec, spk_exempt, spk_err = _resolve_speaking_pair(seg, project, db_path)
+            if spk_err is not None:
+                issues.append(spk_err)
+            elif spk_rec is not None and spk_rec.mouth_box is not None and seg_v_path is not None and seg_v_info is not None:
+                eff_mode = _effective_speaking_mode(seg, seg_v_info)
+                # v2.13 Plate screening (runs before animation is accepted on every speaking plate,
+                # including mask_frozen if explicitly marked speaking with a mouth_box)
+                if eff_mode in ("plate", "frozen") or seg_v_info.is_image or seg.visual.mode == "still":
+                    try:
+                        screen_ev_path = evidence_dir / f"{seg.id}_plate_screen.png"
+                        screen_res = screen_speaking_plate(
+                            seg_v_path,
+                            spk_rec.mouth_box,
+                            evidence_out_path=screen_ev_path,
+                        )
+                        screening_results.append({"segment_id": seg.id, "pair_id": spk_rec.id, **screen_res.to_dict()})
+                        if screen_res.evidence_path:
+                            evidence_paths.append(screen_res.evidence_path)
+                        if not screen_res.passed:
+                            issues.append(
+                                ValidationIssue(
+                                    "error",
+                                    f"{loc}.plate_screening (pair '{spk_rec.id}')",
+                                    f"Plate screening FAILED for segment '{seg.id}' (pair '{spk_rec.id}', "
+                                    f"plate '{seg_v_path.name}'): {screen_res.reason}",
+                                )
+                            )
+                        if (
+                            not spk_exempt
+                            and eff_mode == "plate"
+                            and seg.speaking_painted_cavity is True
+                            and screen_res.geometry.mouth_is_open
+                        ):
+                            issues.append(
+                                ValidationIssue(
+                                    "error",
+                                    f"{loc}.speaking_painted_cavity (pair '{spk_rec.id}')",
+                                    f"Painted oral cavity REFUSED for segment '{seg.id}' (pair '{spk_rec.id}'): "
+                                    f"plate '{seg_v_path.name}' was measured as already open-mouthed "
+                                    f"(open_interior_score={screen_res.geometry.open_interior_score:.3f}); "
+                                    "animation must be warp-only.",
+                                )
+                            )
+                    except (FFmpegError, VerificationError, OSError) as exc:
+                        issues.append(
+                            ValidationIssue(
+                                "error",
+                                f"{loc}.plate_screening (pair '{spk_rec.id}')",
+                                f"Plate screening errored for segment '{seg.id}' (pair '{spk_rec.id}'): {exc}",
+                            )
+                        )
+
+                if not spk_exempt and seg_audio_path is not None:
+                    canvas_mb = _map_mouth_box_to_canvas(
+                        spk_rec.mouth_box,
+                        seg_placement_box if seg.visual.kind == "composite" else None,
+                        project.width,
+                        project.height,
+                    )
+                    spk_cache_payload: dict[str, Any] = {
+                        "pair_id": spk_rec.id,
+                        "mouth_box": list(spk_rec.mouth_box),
+                        "mode": eff_mode,
+                        "painted_cavity": seg.speaking_painted_cavity,
+                    }
+                    rendered_cand: Path | None = None
+                    if seg_narration_prep is not None:
+                        expected_key = compute_segment_cache_key(
+                            visual_hash=sha256_file(seg_v_path),
+                            narration_hash=seg_narration_prep.wav_hash,
+                            cards=seg.cards,
+                            theme=seg.theme,
+                            visual_mode=seg.visual.mode,
+                            width=project.width,
+                            height=project.height,
+                            fps=project.fps,
+                            visual_start=seg.visual.start,
+                            visual_treatment=seg.visual_treatment,
+                            composite=comp_cache_payload_chk,
+                            speaking=spk_cache_payload,
+                            tool_version=__version__,
+                        )
+                        cand_mp4 = paths.cache_dir / "segments" / f"{seg.id}_{expected_key}.mp4"
+                        if cand_mp4.is_file() and cand_mp4.stat().st_size > 0:
+                            rendered_cand = cand_mp4
+
+                    media_to_check: Path | None = None
+                    box_to_check = spk_rec.mouth_box
+                    if rendered_cand is not None:
+                        media_to_check = rendered_cand
+                        box_to_check = canvas_mb
+                    elif eff_mode in ("frozen", "passthrough"):
+                        media_to_check = seg_v_path
+                        box_to_check = spk_rec.mouth_box
+
+                    if media_to_check is not None:
+                        try:
+                            motion_res = verify_speaking_motion(
+                                media_to_check,
+                                seg_audio_path,
+                                box_to_check,
+                                duration=seg_dur,
+                                evidence_dir=evidence_dir,
+                                evidence_prefix=f"{seg.id}_speaking",
+                            )
+                            evidence_paths.extend(motion_res.evidence_paths)
+                            if not motion_res.passed:
+                                issues.append(
+                                    ValidationIssue(
+                                        "error",
+                                        f"{loc} (pair '{spk_rec.id}')",
+                                        f"Speaking-shot verification FAILED for segment '{seg.id}' (pair '{spk_rec.id}'): "
+                                        f"{motion_res.reason}",
+                                    )
+                                )
+                        except (FFmpegError, VerificationError, OSError) as exc:
+                            issues.append(
+                                ValidationIssue(
+                                    "error",
+                                    f"{loc} (pair '{spk_rec.id}')",
+                                    f"Speaking-shot verification errored for segment '{seg.id}' (pair '{spk_rec.id}'): {exc}",
+                                )
+                            )
+
+        if seg.music_bed is not None:
+            mb_path = seg.resolve_music_bed_source(project.base_dir)
+            if mb_path is None or not mb_path.is_file():
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.music_bed.source",
+                        f"Music bed audio file not found: {mb_path or seg.music_bed.source}",
                     )
                 )
 
@@ -711,7 +1055,34 @@ def check_project(
     # Loop-guard mechanical check (warnings only)
     issues.extend(loop_guard_issues(project, probed_durations, visual_info_cache=visual_info_cache))
 
-    return CheckResult(project=project, issues=tuple(issues), probed_durations=probed_durations)
+    # Prompt-to-Movie verification (v2.8: captions, fallback disclosure honesty, cycle-offset SSIM)
+    if project.movie_meta is not None:
+        rendered_for_chk: dict[str, Path] = {}
+        seg_cache_dir = paths.cache_dir / "segments"
+        if seg_cache_dir.is_dir():
+            for seg in project.segments:
+                cands = sorted(
+                    seg_cache_dir.glob(f"{seg.id}_*.mp4"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if cands and cands[0].stat().st_size > 0:
+                    rendered_for_chk[seg.id] = cands[0]
+        mv_issues, _ = verify_movie_project(
+            project,
+            paths,
+            probed_durations,
+            rendered_segments=rendered_for_chk,
+        )
+        issues.extend(mv_issues)
+
+    return CheckResult(
+        project=project,
+        issues=tuple(issues),
+        probed_durations=probed_durations,
+        evidence_paths=tuple(evidence_paths),
+        screening_results=tuple(screening_results),
+    )
 
 
 def plan_project(
@@ -721,6 +1092,7 @@ def plan_project(
     gap_override: float | None = None,
     crossfade_override: bool | None = None,
     strict_check: bool = True,
+    db_path: Path | None = None,
 ) -> EpisodePlan:
     """Step 1: Probe every visual and narration source and compute deterministic timeline."""
     project, issues = load_project(
@@ -741,6 +1113,7 @@ def plan_project(
             tts_cmd_override=tts_cmd_override,
             gap_override=gap_override,
             crossfade_override=crossfade_override,
+            db_path=db_path,
         )
         msg = "\n".join(i.format() for i in full_check.issues)
         raise BuildError(f"Project check failed with {len(full_check.errors)} error(s):\n{msg}")
@@ -762,8 +1135,29 @@ def plan_project(
     visual_hash_cache: dict[Path, str] = {}
     probed_durations: dict[str, float] = {}
 
+    # Designated-model lock check at project level (v2.13)
+    proj_lock_issue = _check_model_lock_issue(
+        project.presenter_id,
+        project.character,
+        "project.presenter_id",
+        project,
+        db_path,
+    )
+    if proj_lock_issue is not None:
+        post_probe_errors.append(proj_lock_issue)
+
     cursor = 0.0
     for idx, seg in enumerate(project.segments):
+        if seg.presenter_id or seg.character:
+            seg_lock_issue = _check_model_lock_issue(
+                seg.presenter_id or project.presenter_id,
+                seg.character or project.character,
+                f"segment '{seg.id}'.presenter_id",
+                project,
+                db_path,
+            )
+            if seg_lock_issue is not None:
+                post_probe_errors.append(seg_lock_issue)
         comp_layers: PlannedCompositeLayers | None = None
         composite_cache_payload: dict[str, Any] | None = None
 
@@ -865,6 +1259,62 @@ def plan_project(
                 )
             )
 
+        speaking_plan: PlannedSpeakingSpec | None = None
+        speaking_cache_payload: dict[str, Any] | None = None
+        if seg.speaking:
+            spk_rec, spk_exempt, spk_err = _resolve_speaking_pair(seg, project, db_path)
+            if spk_err is not None:
+                post_probe_errors.append(spk_err)
+            elif not spk_exempt and spk_rec is not None and spk_rec.mouth_box is not None:
+                eff_mode = _effective_speaking_mode(seg, v_info)
+                measured_geom_dict: dict[str, Any] | None = None
+                if eff_mode == "plate":
+                    spk_w = (comp_layers.presenter_info.width or project.width) if comp_layers is not None else project.width
+                    spk_h = (comp_layers.presenter_info.height or project.height) if comp_layers is not None else project.height
+                    if spk_w > 2 and spk_w % 2 == 1:
+                        spk_w -= 1
+                    if spk_h > 2 and spk_h % 2 == 1:
+                        spk_h -= 1
+                    try:
+                        plate_im = _load_plate_image(v_path, width=spk_w, height=spk_h)
+                        geom = measure_plate_geometry(plate_im, spk_rec.mouth_box)
+                        if seg.speaking_painted_cavity is True and geom.mouth_is_open:
+                            raise PaintedCavityError(
+                                f"Painted oral cavity REFUSED for segment '{seg.id}' (pair '{spk_rec.id}'): "
+                                f"plate '{v_path.name}' was measured as already open-mouthed "
+                                f"(open_interior_score={geom.open_interior_score:.3f}); "
+                                "animation must be warp-only."
+                            )
+                        measured_geom_dict = geom.to_dict()
+                    except (PaintedCavityError, VerificationError, FFmpegError, OSError) as exc:
+                        post_probe_errors.append(
+                            ValidationIssue(
+                                "error",
+                                f"segment '{seg.id}'.speaking",
+                                str(exc),
+                            )
+                        )
+                canvas_mb = _map_mouth_box_to_canvas(
+                    spk_rec.mouth_box,
+                    comp_layers.placement_box if comp_layers is not None else None,
+                    project.width,
+                    project.height,
+                )
+                speaking_plan = PlannedSpeakingSpec(
+                    pair_id=spk_rec.id,
+                    mouth_box=spk_rec.mouth_box,
+                    mode=eff_mode,
+                    canvas_mouth_box=canvas_mb,
+                    painted_cavity=seg.speaking_painted_cavity,
+                    measured_geometry=measured_geom_dict,
+                )
+                speaking_cache_payload = {
+                    "pair_id": spk_rec.id,
+                    "mouth_box": list(spk_rec.mouth_box),
+                    "mode": eff_mode,
+                    "painted_cavity": seg.speaking_painted_cavity,
+                }
+
         cache_key = compute_segment_cache_key(
             visual_hash=v_hash,
             narration_hash=narration.wav_hash,
@@ -877,6 +1327,7 @@ def plan_project(
             visual_start=seg.visual.start,
             visual_treatment=seg.visual_treatment,
             composite=composite_cache_payload,
+            speaking=speaking_cache_payload,
             tool_version=__version__,
         )
         cached_render_path = segments_cache_dir / f"{seg.id}_{cache_key}.mp4"
@@ -892,6 +1343,7 @@ def plan_project(
                 cache_key=cache_key,
                 cached_render_path=cached_render_path,
                 composite_layers=comp_layers,
+                speaking=speaking_plan,
             )
         )
 
@@ -1405,6 +1857,62 @@ def render_segment(
             )
             card_pngs.append(card_path)
 
+    # Plate-driven speaking shot (v2.7): animate mouth from line audio into cached MP4,
+    # then feed directly into the single existing visual/composite/treatment/card pipeline.
+    if seg.speaking is not None and seg.speaking.mode == "plate":
+        speaking_dir = plan.paths.cache_dir / "speaking"
+        speaking_dir.mkdir(parents=True, exist_ok=True)
+        spk_w = (seg.composite_layers.presenter_info.width or W) if seg.composite_layers else W
+        spk_h = (seg.composite_layers.presenter_info.height or H) if seg.composite_layers else H
+        if spk_w > 2 and spk_w % 2 == 1:
+            spk_w -= 1
+        if spk_h > 2 and spk_h % 2 == 1:
+            spk_h -= 1
+        spk_key = sha256_json(
+            {
+                "kind": "speaking_plate",
+                "visual_hash": seg.visual_hash,
+                "narration_hash": seg.narration.wav_hash,
+                "mouth_box": list(seg.speaking.mouth_box),
+                "painted_cavity": seg.speaking.painted_cavity,
+                "width": spk_w,
+                "height": spk_h,
+                "fps": FPS,
+                "duration": round(dur, 4),
+                "tool_version": __version__,
+            }
+        )[:24]
+        spk_mp4 = speaking_dir / f"{seg.spec.id}_{spk_key}.mp4"
+        if _is_valid_cached_render(spk_mp4, dur):
+            spk_info = probe_media(spk_mp4)
+        else:
+            spk_mp4, spk_info = render_speaking_plate_video(
+                seg.visual_path,
+                seg.narration.wav_path,
+                seg.speaking.mouth_box,
+                spk_mp4,
+                width=spk_w,
+                height=spk_h,
+                fps=FPS,
+                duration=dur,
+                painted_cavity=seg.speaking.painted_cavity,
+            )
+
+        if seg.spec.visual.kind == "composite" and seg.composite_layers is not None:
+            new_layers = replace(seg.composite_layers, presenter_path=spk_mp4, presenter_info=spk_info)
+            seg = replace(seg, visual_path=spk_mp4, visual_info=spk_info, composite_layers=new_layers)
+        else:
+            # Composed locked-off speaking frame by default (unless caller explicitly requested zoom)
+            eff_vt = seg.spec.visual_treatment
+            if eff_vt is None:
+                eff_vt = VisualTreatmentSpec(crop="full", zoom=ZoomSpec(mode="none", rate=0.0), zoom_specified=True)
+            new_spec = replace(
+                seg.spec,
+                visual=VisualSpec(source=str(spk_mp4), mode="stretch", start=0.0, kind="standard", composite=None),
+                visual_treatment=eff_vt,
+            )
+            seg = replace(seg, spec=new_spec, visual_path=spk_mp4, visual_info=spk_info)
+
     if seg.spec.visual.kind == "composite" and seg.composite_layers is not None:
         if seg.spec.visual_treatment is None:
             comp_in_args, filter_parts, current_label, audio_idx = _build_composite_filter_chain(plan, seg)
@@ -1915,6 +2423,7 @@ def build_project(
     tts_cmd_override: str | None = None,
     gap_override: float | None = None,
     crossfade_override: bool | None = None,
+    db_path: Path | None = None,
 ) -> BuildReport:
     """Execute the full deterministic CutForge build pipeline."""
     # Step 1: Validate, probe, and plan
@@ -1924,6 +2433,7 @@ def build_project(
         gap_override=gap_override,
         crossfade_override=crossfade_override,
         strict_check=True,
+        db_path=db_path,
     )
 
     for w in plan.warnings:
@@ -1964,6 +2474,12 @@ def build_project(
             else None
         )
 
+        spk_geom_report = (
+            seg.speaking.measured_geometry
+            if (seg.speaking is not None and seg.speaking.measured_geometry is not None)
+            else None
+        )
+
         if only_set is not None and seg.spec.id not in only_set:
             seg_reports.append(
                 SegmentReportEntry(
@@ -1980,6 +2496,7 @@ def build_project(
                     visual_treatment=seg.spec.visual_treatment_summary,
                     capture_provenance=cap_prov,
                     composite=comp_report,
+                    speaking_geometry=spk_geom_report,
                 )
             )
             continue
@@ -2009,6 +2526,7 @@ def build_project(
                 visual_treatment=seg.spec.visual_treatment_summary,
                 capture_provenance=cap_prov,
                 composite=comp_report,
+                speaking_geometry=spk_geom_report,
             )
         )
 
@@ -2058,6 +2576,57 @@ def build_project(
     else:
         print(f"Partial build (--only {','.join(only_segment_ids or [])}): cached selected segment(s); skipped assembly.")
 
+    # Prompt-to-Movie verification & report extension (v2.8)
+    movie_report_payload: dict[str, Any] | None = None
+    if plan.project.movie_meta is not None:
+        rendered_map = {
+            s.spec.id: s.cached_render_path
+            for s in plan.segments
+            if s.cached_render_path.is_file() and s.cached_render_path.stat().st_size > 0
+        }
+        mv_issues, mv_summary = verify_movie_project(
+            plan.project,
+            plan.paths,
+            {s.spec.id: s.duration for s in plan.segments},
+            rendered_segments=rendered_map,
+        )
+        mv_errors = [i for i in mv_issues if i.level == "error"]
+        if only_set is None and mv_errors:
+            msg = "\n".join(i.format() for i in mv_errors)
+            raise BuildError(f"Prompt-to-Movie verification failed with {len(mv_errors)} error(s):\n{msg}")
+
+        mmeta = plan.project.movie_meta
+        compile_actuals = dict(mmeta.get("compile_actuals") or {})
+        compile_actuals["probed_duration_seconds"] = round(plan.total_duration, 3)
+        compile_actuals["master_duration_seconds"] = (
+            round(master_info.duration, 3) if (master_info and master_info.duration) else None
+        )
+        compile_actuals["caption_cue_count"] = cue_count
+        compile_actuals["cache_hits"] = cache_hits
+        compile_actuals["cache_misses"] = cache_misses
+
+        stages = dict(mmeta.get("stages") or {})
+        stages["audio"] = "ok_loudnorm_-16_lufs"
+        stages["assembly"] = "ok" if only_set is None else "partial"
+        stages["verification"] = "ok" if not mv_errors else "failed"
+
+        movie_report_payload = {
+            "title": mmeta.get("title", plan.project.title),
+            "tier": mmeta.get("tier"),
+            "tone": mmeta.get("tone"),
+            "aspect": mmeta.get("aspect"),
+            "approved_by": mmeta.get("approved_by"),
+            "approved_at": mmeta.get("approved_at"),
+            "plan_estimate": mmeta.get("plan_estimate"),
+            "actuals": compile_actuals,
+            "still_fallbacks": list(mmeta.get("still_fallbacks") or []),
+            "still_fallback_count": len(mmeta.get("still_fallbacks") or []),
+            "uncast_or_voice_only": list(mmeta.get("uncast_or_voice_only") or []),
+            "character_references": dict(mmeta.get("character_references") or {}),
+            "stages": stages,
+            "verification": mv_summary,
+        }
+
     # Step 7: Build report
     report = BuildReport(
         tool_version=__version__,
@@ -2080,6 +2649,8 @@ def build_project(
         segments=seg_reports,
         frame_check_paths=[str(fp) for fp in frame_paths],
         warnings=list(plan.warnings),
+        movie_report=movie_report_payload,
+        generation=dict(plan.project.generation_meta) if plan.project.generation_meta else None,
     )
 
     human_summary = write_build_report(report, plan.paths.report_json_path, plan.paths.report_txt_path)

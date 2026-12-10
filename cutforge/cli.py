@@ -11,17 +11,55 @@ from typing import Any, Sequence
 from . import __version__
 from .bank import (
     BankError,
+    ModelLockError,
     add_character,
     check_bank,
+    designate_character_model,
+    ensure_frozen_bank_initialized,
     export_registry,
+    format_bank_integrity_table,
     format_character_detail,
     get_character,
     import_registry,
     list_characters,
+    list_designations,
     resolve_bank_db_path,
     retire_character,
+    set_character_mouth_box,
     set_character_voice,
     validate_registry_json,
+)
+from .bank_clip import (
+    bank_from_video_clip,
+    bank_voice_from_audio,
+    export_bank_backup,
+    import_bank_backup,
+)
+from .project_ops import (
+    ProjectOpsError,
+    discover_workspace_projects,
+    inspect_project_for_delete,
+    list_trashed_projects,
+    permanent_delete_trashed_project,
+    restore_trashed_project,
+    trash_project,
+)
+from .provider_config import (
+    ProviderConfigError,
+    format_config_check,
+    remove_provider_key,
+    set_provider_base_url,
+    set_provider_config,
+    set_provider_key,
+    test_provider_connection,
+)
+from .local_ai import (
+    LocalAIConfigError,
+    VALID_LOCAL_BACKENDS,
+    VALID_ROUTING_MODES,
+    format_local_ai_check,
+    set_routing_mode,
+    update_local_backend_config,
 )
 from .capture import (
     CaptureError,
@@ -33,12 +71,22 @@ from .capture import (
     record_capture,
 )
 from .capture_ui import serve_capture_ui
+from .tailscale_access import TailscaleConfigError
 from .cards import FontNotFoundError
 from .gen.compile import compile_draft
-from .gen.models import GenerationError, VALID_PROVIDERS, redact_secrets
+from .gen.models import GenerationError, VALID_PROVIDERS, VALID_VISUAL_GEN_MODES, redact_secrets
+from .gen.movie import (
+    cast_movie_character,
+    compile_movie,
+    is_movie_draft,
+    plan_movie,
+)
 from .gen.workflow import approve_draft, generate_draft
 from .media import FFmpegError, VerificationError
 from .narration import TTSError
+from .schema import safe_filename
+from .speaking import PaintedCavityError
+from .tts_local import LocalTTSError, synthesize_wav
 from .pipeline import (
     BuildError,
     build_project,
@@ -132,6 +180,15 @@ def _build_bank_subparser(sub: Any) -> None:
     p_set_voice.add_argument("--tts-cmd", default=None, help="TTS command template for voice reachability probe.")
     _add_bank_common(p_set_voice)
 
+    # bank set-mouth-box
+    p_set_mb = bank_sub.add_parser(
+        "set-mouth-box",
+        help="Set relative mouth box (x,y,w,h in [0,1]) for speaking-shot animation and verification.",
+    )
+    p_set_mb.add_argument("char_id", help="Character id.")
+    p_set_mb.add_argument("mouth_box", help="Relative mouth box 'x,y,w,h' (e.g. 0.40,0.58,0.20,0.10).")
+    _add_bank_common(p_set_mb)
+
     # bank list
     p_list = bank_sub.add_parser("list", help="List registered characters from bank/bank.db.")
     p_list.add_argument("--all", action="store_true", dest="include_retired", help="Include retired characters.")
@@ -172,6 +229,66 @@ def _build_bank_subparser(sub: Any) -> None:
     p_import.add_argument("--update", action="store_true", help="Replace existing records per pair.")
     p_import.add_argument("--tts-cmd", default=None, help="Optional TTS command template for advisory voice warnings.")
     _add_bank_common(p_import)
+
+    # bank add-from-clip (v2.9)
+    p_clip = bank_sub.add_parser(
+        "add-from-clip",
+        help="Bank a character/voice pair from ONE video clip (extracts face plate, mouth box & trimmed voice reference).",
+    )
+    p_clip.add_argument("clip", type=Path, help="Path to character video clip.")
+    p_clip.add_argument("--name", required=True, help="Display name for the banked character.")
+    p_clip.add_argument("--gender", default="male", choices=("male", "female"), help="Character gender (default: male).")
+    p_clip.add_argument("--id", dest="char_id", default=None, help="Optional explicit character slug ID.")
+    p_clip.add_argument("--mouth-box", default=None, help="Optional relative mouth box 'x,y,w,h' (auto-suggested if omitted).")
+    p_clip.add_argument("--lanes", default="short,training", help="Comma-separated lanes (default: short,training).")
+    p_clip.add_argument("--notes", default=None, help="Optional character notes.")
+    _add_bank_common(p_clip)
+
+    # bank add-voice-from-audio (v2.9)
+    p_vaudio = bank_sub.add_parser(
+        "add-voice-from-audio",
+        help="Bank a voice-only reference pair from an audio file (INCOMPLETE — face/avatar missing).",
+    )
+    p_vaudio.add_argument("audio", type=Path, help="Path to speech audio file.")
+    p_vaudio.add_argument("--name", required=True, help="Display name for the voice pair.")
+    p_vaudio.add_argument("--gender", default="male", choices=("male", "female"), help="Voice gender (default: male).")
+    p_vaudio.add_argument("--id", dest="char_id", default=None, help="Optional explicit character slug ID.")
+    p_vaudio.add_argument("--lanes", default="short,training", help="Comma-separated lanes (default: short,training).")
+    p_vaudio.add_argument("--notes", default=None, help="Optional notes.")
+    _add_bank_common(p_vaudio)
+
+    # bank backup-export / backup-import (v2.9)
+    p_bexp = bank_sub.add_parser(
+        "backup-export",
+        help="Export portable bank registry backup bundle (registry JSON + asset manifest & hashes + local assets).",
+    )
+    p_bexp.add_argument("--out", type=Path, required=True, dest="out_path", help="Destination .zip or .json backup path.")
+    _add_bank_common(p_bexp)
+
+    p_bimp = bank_sub.add_parser(
+        "backup-import",
+        help="Import a bank backup bundle ADDS-ONLY (existing pair IDs are never overwritten).",
+    )
+    p_bimp.add_argument("bundle", type=Path, help="Path to bank backup .zip or .json bundle.")
+    _add_bank_common(p_bimp)
+
+    # bank designate / designations (v2.13 designated-model lock)
+    p_des = bank_sub.add_parser(
+        "designate",
+        help="Lock a character name to ONE canonical active bank pair (recorded with date & reason).",
+    )
+    p_des.add_argument("character_name", help="Canonical character name (e.g. 'Cyborg Mark').")
+    p_des.add_argument("pair_id", help="Active bank pair ID to designate as THE model for this character.")
+    p_des.add_argument("--reason", required=True, help="Explicit reason for this model designation (required).")
+    p_des.add_argument("--date", default=None, dest="designated_on", help="Designation date YYYY-MM-DD (default: today UTC).")
+    p_des.add_argument("--by", default="owner", dest="designated_by", help="Who made the ruling (default: owner).")
+    _add_bank_common(p_des)
+
+    p_des_list = bank_sub.add_parser(
+        "designations",
+        help="List all designated-model locks in bank/bank.db.",
+    )
+    _add_bank_common(p_des_list)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -248,11 +365,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=8765,
         help="Local port for --ui (default: 8765; bound to 127.0.0.1).",
     )
+    p_cap.add_argument(
+        "--tailscale",
+        action="store_true",
+        help="Also listen on this host's Tailscale IPv4 address (100.64.0.0/10) for this session (never 0.0.0.0).",
+    )
 
     # --- v2.3.1 Local Capture Studio Web UI ---
     p_ui = sub.add_parser(
         "ui",
-        help="Launch the local browser Capture Studio UI (127.0.0.1 only) with live viewfinder and Record button.",
+        help="Launch the local browser Capture Studio UI (127.0.0.1 by default; opt-in --tailscale for 100.64.0.0/10).",
     )
     p_ui.add_argument(
         "--project",
@@ -267,16 +389,208 @@ def build_parser() -> argparse.ArgumentParser:
         default=8765,
         help="Local port on 127.0.0.1 (default: 8765).",
     )
+    p_ui.add_argument(
+        "--tailscale",
+        action="store_true",
+        help="Enable opt-in Tailscale tailnet listener (100.64.0.0/10 only, token-gated; never 0.0.0.0) for this session.",
+    )
 
     # --- v2.1 / v2.2 Voice & Avatar Bank / Character Registry ---
     _build_bank_subparser(sub)
 
+    # --- v2.9 Provider API Keys & Config ---
+    p_cfg = sub.add_parser(
+        "config",
+        help="Manage local provider API keys (Gemini, Claude, ChatGPT/OpenAI, Muse) outside project folders.",
+    )
+    cfg_sub = p_cfg.add_subparsers(dest="config_command", required=True)
+
+    p_setk = cfg_sub.add_parser("set-key", help="Store an API key (and optional Muse/cloud fields) in local CutForge Settings.")
+    p_setk.add_argument("provider", help="Provider: gemini, claude, openai (chatgpt), muse, amd-cloud, google-cloud.")
+    p_setk.add_argument("--key", default=None, help="API key value (or omit / pass --key-stdin to read from stdin).")
+    p_setk.add_argument("--key-stdin", action="store_true", help="Read API key from stdin.")
+    p_setk.add_argument("--base-url", default=None, help="Optional custom Base URL (Muse or AMD Cloud).")
+
+    p_setcloud = cfg_sub.add_parser(
+        "set-cloud",
+        help="Configure AMD Cloud (Base URL, Model, optional API Key) or Google Cloud Vertex AI (Project ID, Location, Model, API Key).",
+    )
+    p_setcloud.add_argument("provider", choices=("amd-cloud", "google-cloud"), help="Cloud provider: amd-cloud or google-cloud.")
+    p_setcloud.add_argument("--url", default=None, dest="base_url", help="Base URL for AMD Cloud OpenAI-compatible endpoint.")
+    p_setcloud.add_argument("--project", default=None, dest="project_id", help="Google Cloud Project ID (Vertex AI).")
+    p_setcloud.add_argument("--location", default=None, help="Google Cloud Location (e.g. us-central1, global).")
+    p_setcloud.add_argument("--model", default=None, help="Model name (free text).")
+    p_setcloud.add_argument("--key", default=None, help="API key (optional for AMD Cloud, required for Google Cloud).")
+    p_setcloud.add_argument("--key-stdin", action="store_true", help="Read API key from stdin.")
+    p_setcloud.add_argument("--clear-key", action="store_true", help="Clear stored optional API key (AMD Cloud).")
+
+    p_testk = cfg_sub.add_parser("test-key", help="Run one minimal real API request to verify provider connectivity.")
+    p_testk.add_argument("provider", help="Provider: gemini, claude, openai (chatgpt), muse, amd-cloud, google-cloud.")
+
+    p_remk = cfg_sub.add_parser("remove-key", help="Remove stored Settings API key/config for a provider.")
+    p_remk.add_argument("provider", help="Provider: gemini, claude, openai (chatgpt), muse, amd-cloud, google-cloud.")
+
+    cfg_sub.add_parser("check", help="Report CONFIGURED / NOT CONFIGURED status and effective source (never prints keys).")
+    cfg_sub.add_parser(
+        "local-check",
+        help="Probe local zero-API-key AI runtimes (Ollama, LM Studio, ComfyUI) and print hybrid routing status.",
+    )
+    p_setloc = cfg_sub.add_parser(
+        "set-local",
+        help="Configure local zero-API-key AI backend URL/model/checkpoint/workflow (Ollama, LM Studio, ComfyUI).",
+    )
+    p_setloc.add_argument("backend", choices=VALID_LOCAL_BACKENDS, help="Local backend: ollama, lmstudio, or comfyui.")
+    p_setloc.add_argument("--url", default=None, dest="base_url", help="Base URL (e.g. http://127.0.0.1:11434).")
+    p_setloc.add_argument("--model", default=None, help="Model name (Ollama / LM Studio).")
+    p_setloc.add_argument("--checkpoint", default=None, help="Default checkpoint filename (ComfyUI).")
+    p_setloc.add_argument("--image-workflow", default=None, dest="image_workflow", help="Path to custom ComfyUI image API workflow JSON.")
+    p_setloc.add_argument("--video-workflow", default=None, dest="video_workflow", help="Path to custom ComfyUI video API workflow JSON.")
+
+    p_setrt = cfg_sub.add_parser(
+        "set-routing",
+        help="Set hybrid AI routing preference: local_first (default), local_only, or cloud_only.",
+    )
+    p_setrt.add_argument("mode", choices=VALID_ROUTING_MODES, help="Hybrid routing mode.")
+
+    # --- v2.9 Project Management (Delete / Trash / Restore / Purge) ---
+    p_proj = sub.add_parser(
+        "project",
+        help="Manage workspace projects safely (list, soft-delete to trash, restore, permanent delete).",
+    )
+    proj_sub = p_proj.add_subparsers(dest="project_command", required=True)
+
+    p_plist = proj_sub.add_parser("list", help="List active and trashed projects in the workspace.")
+    p_plist.add_argument("--workspace", type=Path, default=Path.cwd(), help="Workspace directory (default: current directory).")
+
+    p_pdel = proj_sub.add_parser(
+        "delete",
+        help="Move a project into workspace _trash/ (requires --confirm and --confirm-name matching project name).",
+    )
+    p_pdel.add_argument("project_name", help="Project name, title, or relative path.")
+    p_pdel.add_argument("--workspace", type=Path, default=Path.cwd(), help="Workspace directory.")
+    p_pdel.add_argument("--confirm", action="store_true", help="Explicit confirmation flag (step 1 of 2).")
+    p_pdel.add_argument("--confirm-name", default=None, help="Exact project name/title to confirm deletion (step 2 of 2).")
+
+    p_prest = proj_sub.add_parser("restore", help="Restore a trashed project from workspace _trash/ intact.")
+    p_prest.add_argument("trash_id", help="Trash entry ID from `cutforge project list`.")
+    p_prest.add_argument("--workspace", type=Path, default=Path.cwd(), help="Workspace directory.")
+
+    p_ppurge = proj_sub.add_parser(
+        "purge",
+        help="Permanently delete an ALREADY-TRASHED project (requires --confirm and --confirm-name).",
+    )
+    p_ppurge.add_argument("trash_id", help="Trash entry ID from `cutforge project list`.")
+    p_ppurge.add_argument("--workspace", type=Path, default=Path.cwd(), help="Workspace directory.")
+    p_ppurge.add_argument("--confirm", action="store_true", help="Explicit permanent-delete confirmation flag.")
+    p_ppurge.add_argument("--confirm-name", default=None, help="Exact project name/title to confirm permanent delete.")
+
+    # --- v2.8 Prompt-to-Movie (Generative Studio: full film from a single prompt) ---
+    p_movie = sub.add_parser(
+        "movie",
+        help="Prompt-to-Movie pipeline: plan, cast, approve, and compile a full film from a single prompt.",
+    )
+    movie_sub = p_movie.add_subparsers(dest="movie_command", required=True)
+
+    p_mplan = movie_sub.add_parser(
+        "plan",
+        help="Stage 1+2: Generate a validated Movie Plan (with generation_estimate & bank casting proposals).",
+    )
+    p_mplan.add_argument("premise", help="Natural-language movie premise.")
+    p_mplan.add_argument("--title", default=None, help="Optional movie title.")
+    p_mplan.add_argument(
+        "--tier",
+        default="trailer",
+        help="Length tier: trailer (<=1m), short (<=5m), short_film (<=15m), episode (<=25m). Longer works are planned act-by-act.",
+    )
+    p_mplan.add_argument("--tone", default="cinematic sci-fi thriller", help="Tone or genre.")
+    p_mplan.add_argument("--aspect", default="16:9", help="Aspect ratio (16:9, 9:16, 1:1, or WxH).")
+    p_mplan.add_argument("--provider", choices=VALID_PROVIDERS, default="gemini", help="LLM provider (default: gemini).")
+    p_mplan.add_argument("--model", default=None, help="Optional LLM model override.")
+    p_mplan.add_argument("--out-dir", type=Path, default=None, help="Optional draft folder destination.")
+    _add_bank_common(p_mplan)
+
+    p_mcast = movie_sub.add_parser(
+        "cast",
+        help="Stage 2: Assign a Voice & Avatar Bank pair to a Movie Plan character (or approve as voice-only).",
+    )
+    p_mcast.add_argument("draft", type=Path, help="Path to movie draft folder.")
+    p_mcast.add_argument("character_id", help="Character ID from movie-plan.json.")
+    p_mcast.add_argument("--pair", default=None, dest="pair_id", help="Bank pair ID from bank/bank.db.")
+    p_mcast.add_argument(
+        "--voice-only",
+        action="store_true",
+        help="Approve character as off-screen voice-only (still requires a banked voice via --pair).",
+    )
+    _add_bank_common(p_mcast)
+
+    p_mapprove = movie_sub.add_parser(
+        "approve",
+        help="Approve a Movie Plan draft folder (mandatory human gate before compile).",
+    )
+    p_mapprove.add_argument("draft", type=Path, help="Path to movie draft folder.")
+    p_mapprove.add_argument("--by", default=None, dest="approved_by", help="Approver name.")
+
+    p_mcompile = movie_sub.add_parser(
+        "compile",
+        help="Stage 3-5: Compile an approved, cast Movie Plan into a standard CutForge project.json.",
+    )
+    p_mcompile.add_argument("draft", type=Path, help="Path to approved movie draft folder.")
+    p_mcompile.add_argument("--out", type=Path, default=None, dest="out_dir", help="Optional compiled project output folder.")
+    p_mcompile.add_argument("--tts-cmd", default=None, help="Optional TTS command template to embed in project.json.")
+    p_mcompile.add_argument("--fps", type=int, default=30, help="Target project FPS (default: 30).")
+    p_mcompile.add_argument(
+        "--motion-backend",
+        choices=("procedural", "comfyui", "gemini"),
+        default="procedural",
+        help="Motion visual generator backend (default: procedural offline; optional: comfyui local AI, gemini).",
+    )
+    p_mcompile.add_argument(
+        "--fail-motion-shot",
+        action="append",
+        default=[],
+        help="Simulate motion generation failure on a specific shot ID (repeatable; triggers disclosed still fallback).",
+    )
+    _add_bank_common(p_mcompile)
+
     # --- v2 Generative Studio commands ---
     p_gen = sub.add_parser(
         "generate",
-        help="Generate a validated script-plan draft folder from a generation request JSON.",
+        help="Generate a validated script-plan draft folder from a request JSON or direct --prompt (15-30m baseline, 2+ hr capable).",
     )
-    p_gen.add_argument("request", type=Path, help="Path to generation request JSON file.")
+    p_gen.add_argument("request", type=Path, nargs="?", default=None, help="Path to generation request JSON file (optional if --prompt is used).")
+    p_gen.add_argument(
+        "--prompt",
+        default=None,
+        help="Direct user prompt for a long-form video (<= 30 min); creates a request JSON automatically.",
+    )
+    p_gen.add_argument(
+        "--title",
+        default=None,
+        help="Video title when generating directly from --prompt.",
+    )
+    p_gen.add_argument(
+        "--minutes",
+        type=float,
+        default=None,
+        help="Target video length in minutes (15-30 min baseline; supports multi-hour videos such as 60 or 120 min).",
+    )
+    p_gen.add_argument(
+        "--webcam",
+        action="append",
+        default=[],
+        help="Workstation webcam recording MP4 to weave into the generated video as presenter clips (repeatable).",
+    )
+    p_gen.add_argument(
+        "--visual-gen",
+        choices=VALID_VISUAL_GEN_MODES,
+        default=None,
+        help="Visual generator for non-webcam scenes: 'local' slides/cards (default) or opt-in 'gemini' plates.",
+    )
+    p_gen.add_argument(
+        "--voice",
+        default=None,
+        help="Narration voice name when generating directly from --prompt.",
+    )
     p_gen.add_argument(
         "--provider",
         choices=VALID_PROVIDERS,
@@ -291,6 +605,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gen.add_argument("--tts-cmd", default=None, help="TTS command template for bank voice verification.")
     _add_bank_common(p_gen)
+
+    # --- v2.5 Local OS TTS helper ---
+    p_tts = sub.add_parser(
+        "tts-speak",
+        help="Synthesize narration text from stdin (or --text) to a WAV file using built-in Windows SAPI TTS.",
+    )
+    p_tts.add_argument("--voice", default="default", help="Voice name substring (default: system default voice).")
+    p_tts.add_argument("--speed", type=int, default=100, help="Speech speed percentage (default: 100).")
+    p_tts.add_argument("--output", type=Path, required=True, help="Output WAV file path.")
+    p_tts.add_argument("--text", default=None, help="Optional text string (reads stdin when omitted).")
 
     p_approve = sub.add_parser(
         "approve",
@@ -337,19 +661,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip the size-capped web encode step.",
     )
     _add_common_overrides(p_build)
+    _add_bank_common(p_build)
 
     p_probe = sub.add_parser("probe", help="Print probed segment durations and total runtime without rendering video.")
     p_probe.add_argument("project", type=Path, help="Path to episode project JSON file.")
     _add_common_overrides(p_probe)
+    _add_bank_common(p_probe)
 
-    p_check = sub.add_parser("check", help="Validate schema, card windows, file existence, themes, and fonts.")
+    p_check = sub.add_parser("check", help="Validate schema, card windows, file existence, themes, fonts, and speaking shots.")
     p_check.add_argument("project", type=Path, help="Path to episode project JSON file.")
     _add_common_overrides(p_check)
+    _add_bank_common(p_check)
 
     p_frames = sub.add_parser("frames", help="Extract verification PNG frames at segment starts and card midpoints.")
     p_frames.add_argument("project", type=Path, help="Path to episode project JSON file.")
     p_frames.add_argument("--out-dir", type=Path, default=None, help="Optional output directory for extracted PNGs.")
     _add_common_overrides(p_frames)
+    _add_bank_common(p_frames)
 
     p_insert = sub.add_parser("insert", help="Splice a segment JSON into a project file after an existing segment.")
     p_insert.add_argument("project", type=Path, help="Path to episode project JSON file.")
@@ -458,6 +786,17 @@ def _handle_bank_command(args: argparse.Namespace) -> int:
         print(f"VOICE UPDATED: {rec.id} -> {rec.voice_id} ({rec.voice_gender})")
         return 0
 
+    if cmd == "set-mouth-box":
+        rec = set_character_mouth_box(
+            args.char_id,
+            args.mouth_box,
+            db_path=args.db_path,
+        )
+        mb = rec.mouth_box
+        mb_str = ",".join(f"{v:g}" for v in mb) if mb else "(none)"
+        print(f"MOUTH BOX UPDATED: {rec.id} ({rec.name}) -> {mb_str}")
+        return 0
+
     if cmd == "list":
         entries = list_characters(db_path=args.db_path, include_retired=args.include_retired)
         if not entries:
@@ -526,9 +865,16 @@ def _handle_bank_command(args: argparse.Namespace) -> int:
             lane=args.lane,
             include_retired=args.include_retired,
         )
+        print(format_bank_integrity_table(outcomes))
+        print("")
         any_errors = False
         for oc in outcomes:
-            print(f"[{oc.readiness.upper()}] {oc.character_id} ({oc.name}) | voice={oc.active_voice or 'none'}")
+            comp_str = oc.completeness
+            if oc.missing_pieces:
+                comp_str += f" (missing: {', '.join(oc.missing_pieces)})"
+            print(
+                f"[{oc.readiness.upper()}] [{comp_str}] {oc.character_id} ({oc.name}) | voice={oc.active_voice or 'none'}"
+            )
             if oc.fallback_used is not None:
                 fb = oc.fallback_used
                 print(
@@ -542,6 +888,95 @@ def _handle_bank_command(args: argparse.Namespace) -> int:
                 any_errors = True
                 print(f"  [ERROR] {e}", file=sys.stderr)
         return 1 if any_errors else 0
+
+    if cmd == "add-from-clip":
+        lanes = [tok.strip() for tok in (args.lanes or "").split(",") if tok.strip()]
+        res = bank_from_video_clip(
+            args.clip,
+            name=args.name,
+            gender=args.gender,
+            char_id=args.char_id,
+            lanes=lanes,
+            mouth_box=args.mouth_box,
+            role_notes=args.notes,
+            db_path=args.db_path,
+        )
+        rec = res["character"]
+        comp = res["completeness"]
+        print(f"BANKED FROM CLIP: {rec.id} ({rec.name}) [{comp['status']}]")
+        print(f"  Plate: {res['plate_path']} | mouth_box={res['mouth_box']}")
+        if res["voice_missing"]:
+            print("  Voice: MISSING (INCOMPLETE — source clip had no usable speech audio)")
+        else:
+            print(
+                f"  Voice ref: {res['voice_ref_path']} "
+                f"({res['voice_ref_duration']:.2f}s, {res['voice_ref_loudness_lufs']:.1f} LUFS)"
+            )
+        return 0
+
+    if cmd == "add-voice-from-audio":
+        lanes = [tok.strip() for tok in (args.lanes or "").split(",") if tok.strip()]
+        res = bank_voice_from_audio(
+            args.audio,
+            name=args.name,
+            gender=args.gender,
+            char_id=args.char_id,
+            lanes=lanes,
+            role_notes=args.notes,
+            db_path=args.db_path,
+        )
+        rec = res["character"]
+        comp = res["completeness"]
+        print(f"BANKED VOICE FROM AUDIO: {rec.id} ({rec.name}) [{comp['status']}]")
+        print(
+            f"  Voice ref: {res['voice_ref_path']} "
+            f"({res['voice_ref_duration']:.2f}s, {res['voice_ref_loudness_lufs']:.1f} LUFS) | missing: {', '.join(comp['missing'])}"
+        )
+        return 0
+
+    if cmd == "backup-export":
+        res = export_bank_backup(args.out_path, db_path=args.db_path)
+        print(
+            f"EXPORTED BANK BACKUP: {res['backup_path']} "
+            f"({res['pair_count']} pair(s), {res['asset_count']} asset(s), {res['size_bytes']:,} bytes)"
+        )
+        return 0
+
+    if cmd == "backup-import":
+        res = import_bank_backup(args.bundle, db_path=args.db_path)
+        print(
+            f"IMPORTED BANK BACKUP (adds-only): added={res['added_count']}, "
+            f"skipped={res['skipped_count']}, restored_assets={res['restored_assets']}"
+        )
+        for e in res.get("errors") or []:
+            print(f"  [WARN] {e}", file=sys.stderr)
+        return 0
+
+    if cmd == "designate":
+        des = designate_character_model(
+            args.character_name,
+            args.pair_id,
+            reason=args.reason,
+            designated_on=args.designated_on,
+            designated_by=args.designated_by,
+            db_path=args.db_path,
+        )
+        print(
+            f"DESIGNATED CANONICAL MODEL: {des.character_name} -> {des.pair_id} "
+            f"(on {des.designated_on} by {des.designated_by}: {des.reason})"
+        )
+        return 0
+
+    if cmd == "designations":
+        des_list = list_designations(db_path=args.db_path)
+        if not des_list:
+            print("No designated-model locks recorded in bank.")
+            return 0
+        print(f"{'Character':<24} {'Designated Pair':<30} {'Date':<12} {'By':<12} Reason")
+        print("-" * 108)
+        for d in des_list:
+            print(f"{d.character_name:<24} {d.pair_id:<30} {d.designated_on:<12} {d.designated_by:<12} {d.reason}")
+        return 0
 
     raise BankError(f"Unknown bank command: {cmd}")
 
@@ -558,7 +993,11 @@ def _parse_resolution(res_str: str) -> tuple[int, int]:
 
 def _handle_capture_command(args: argparse.Namespace) -> int:
     if args.ui:
-        serve_capture_ui(project_path=args.project_path, port=args.port)
+        serve_capture_ui(
+            project_path=args.project_path,
+            port=args.port,
+            tailscale=bool(getattr(args, "tailscale", False)),
+        )
         return 0
 
     if args.list_devices:
@@ -583,12 +1022,17 @@ def _handle_capture_command(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    ensure_frozen_bank_initialized()
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
         if args.command == "ui":
-            serve_capture_ui(project_path=args.project_path, port=args.port)
+            serve_capture_ui(
+                project_path=args.project_path,
+                port=args.port,
+                tailscale=bool(getattr(args, "tailscale", False)),
+            )
             return 0
 
         if args.command == "capture":
@@ -597,9 +1041,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "bank":
             return _handle_bank_command(args)
 
+        if args.command == "tts-speak":
+            spoken = args.text if args.text is not None else sys.stdin.read()
+            out_wav = synthesize_wav(spoken, args.output, voice=args.voice, speed=args.speed)
+            print(f"TTS OK: {out_wav}")
+            return 0
+
         if args.command == "generate":
+            req_file = args.request
+            if req_file is None:
+                if not args.prompt or not args.prompt.strip():
+                    parser.error("`generate` requires either a request JSON path or --prompt.")
+                title_str = (args.title or args.prompt.strip()[:56]).strip()
+                target_mins = args.minutes if args.minutes is not None else 15.0
+                out_base = (args.out_dir.parent if args.out_dir else Path.cwd()).resolve()
+                out_base.mkdir(parents=True, exist_ok=True)
+                req_file = out_base / f"{safe_filename(title_str)}.request.json"
+                req_payload: dict[str, Any] = {
+                    "template": "longform",
+                    "title": title_str,
+                    "prompt": args.prompt.strip(),
+                    "provider": args.provider or "gemini",
+                    "target_minutes": target_mins,
+                    "visual_gen": args.visual_gen or "local",
+                    "voice": {"name": args.voice or "default", "speed": 100},
+                }
+                if args.webcam:
+                    req_payload["webcam_clips"] = [str(Path(w).resolve()) if Path(w).exists() else w for w in args.webcam]
+                if args.tts_cmd:
+                    req_payload["tts_cmd"] = args.tts_cmd
+                req_file.write_text(json.dumps(req_payload, indent=2) + "\n", encoding="utf-8")
+            elif args.minutes is not None or args.webcam or args.visual_gen is not None:
+                # Apply CLI overrides onto a copy when overriding an existing request JSON
+                raw_req = json.loads(req_file.read_text(encoding="utf-8"))
+                if args.minutes is not None:
+                    raw_req["target_minutes"] = args.minutes
+                if args.webcam:
+                    existing_wc = list(raw_req.get("webcam_clips") or [])
+                    for w in args.webcam:
+                        if w not in existing_wc:
+                            existing_wc.append(w)
+                    raw_req["webcam_clips"] = existing_wc
+                if args.visual_gen is not None:
+                    raw_req["visual_gen"] = args.visual_gen
+                override_req = req_file.with_name(f"{req_file.stem}.cli_override.json")
+                override_req.write_text(json.dumps(raw_req, indent=2) + "\n", encoding="utf-8")
+                req_file = override_req
+
             draft_dir = generate_draft(
-                args.request,
+                req_file,
                 provider_override=args.provider,
                 out_dir=args.out_dir,
                 db_path=args.db_path,
@@ -618,7 +1108,184 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
+        if args.command == "config":
+            cc = args.config_command
+            if cc == "check":
+                print(format_config_check())
+                return 0
+            if cc == "set-key":
+                key_val = args.key
+                if args.key_stdin or key_val is None:
+                    if key_val is None and not args.key_stdin and args.base_url:
+                        st = set_provider_base_url(args.provider, args.base_url)
+                        print(f"UPDATED BASE URL: {st['label']} -> {st['base_url']}")
+                        return 0
+                    key_val = sys.stdin.read().strip()
+                st = set_provider_key(args.provider, key_val, base_url=args.base_url)
+                print(
+                    f"SAVED KEY: {st['label']} ({st['masked_key']}) | effective source: {st['source']}"
+                )
+                return 0
+            if cc == "set-cloud":
+                key_val = args.key
+                if args.key_stdin:
+                    key_val = sys.stdin.read().strip()
+                st = set_provider_config(
+                    args.provider,
+                    api_key=key_val,
+                    base_url=args.base_url,
+                    model=args.model,
+                    project_id=args.project_id,
+                    location=args.location,
+                    clear_api_key=bool(args.clear_key),
+                )
+                print(f"SAVED CLOUD PROVIDER: {st['label']} [{st['status']}] ({st['source']})")
+                return 0
+            if cc == "remove-key":
+                st = remove_provider_key(args.provider)
+                print(f"REMOVED STORED KEY: {st['label']} | effective status: {st['status']} ({st['source']})")
+                return 0
+            if cc == "test-key":
+                tr = test_provider_connection(args.provider)
+                tag = "PASS" if tr.ok else "FAIL"
+                print(f"[{tag}] {tr.label} ({tr.source}): {tr.message}")
+                return 0 if tr.ok else 1
+            if cc == "local-check":
+                print(format_local_ai_check())
+                return 0
+            if cc == "set-local":
+                cfg = update_local_backend_config(
+                    args.backend,
+                    base_url=args.base_url,
+                    model=args.model,
+                    checkpoint=args.checkpoint,
+                    image_workflow=args.image_workflow,
+                    video_workflow=args.video_workflow,
+                )
+                sec = cfg[args.backend]
+                print(f"SAVED LOCAL AI ({args.backend}): {json.dumps(sec)}")
+                return 0
+            if cc == "set-routing":
+                cfg = set_routing_mode(args.mode)
+                print(f"SAVED AI ROUTING MODE: {cfg['routing_mode']}")
+                return 0
+            parser.error(f"Unknown config subcommand: {cc}")
+            return 2
+
+        if args.command == "project":
+            pc = args.project_command
+            ws = args.workspace.resolve()
+            if pc == "list":
+                active = discover_workspace_projects(ws)
+                trashed = list_trashed_projects(ws)
+                print(f"Active projects ({len(active)}):")
+                for pr in active:
+                    print(f"  - {pr['name']} ({pr['title']}) -> {pr['rel']}")
+                print(f"Trashed projects ({len(trashed)}):")
+                for tr in trashed:
+                    print(f"  - {tr['trash_id']} | {tr['name']} (trashed {tr['trashed_at_utc']})")
+                return 0
+            if pc == "delete":
+                info = inspect_project_for_delete(ws, args.project_name)
+                if info["cross_references"]:
+                    print(f"WARNING: {len(info['cross_references'])} other project(s) reference assets in '{info['name']}':")
+                    for ref in info["cross_references"]:
+                        print(f"  - {ref['referencing_project']} ({ref['referencing_path']}) -> {ref['referenced_asset']}")
+                meta = trash_project(
+                    ws,
+                    args.project_name,
+                    confirm=bool(args.confirm),
+                    confirm_name=args.confirm_name,
+                )
+                print(
+                    f"MOVED TO TRASH: {meta['name']} -> _trash/{meta['trash_id']} "
+                    f"({meta['file_count']} file(s), {meta['total_bytes']:,} bytes)"
+                )
+                return 0
+            if pc == "restore":
+                res = restore_trashed_project(ws, args.trash_id)
+                print(f"RESTORED PROJECT: {res['name']} -> {res['project_path']}")
+                return 0
+            if pc == "purge":
+                res = permanent_delete_trashed_project(
+                    ws,
+                    args.trash_id,
+                    confirm=bool(args.confirm),
+                    confirm_name=args.confirm_name,
+                )
+                print(f"PERMANENTLY DELETED: {res['name']} (trash_id={res['trash_id']})")
+                return 0
+            parser.error(f"Unknown project subcommand: {pc}")
+            return 2
+
+        if args.command == "movie":
+            if args.movie_command == "plan":
+                draft_dir = plan_movie(
+                    args.premise,
+                    title=args.title,
+                    tier=args.tier,
+                    tone=args.tone,
+                    aspect=args.aspect,
+                    provider=args.provider,
+                    model=args.model,
+                    out_dir=args.out_dir,
+                    db_path=args.db_path,
+                )
+                print(f"MOVIE PLAN GENERATED (state=draft): {draft_dir}")
+                print(f"  Review: {draft_dir / 'movie-plan.md'}")
+                print(f"  Approve: cutforge approve {draft_dir}")
+                return 0
+            if args.movie_command == "cast":
+                updated_char = cast_movie_character(
+                    args.draft,
+                    args.character_id,
+                    pair_id=args.pair_id,
+                    voice_only=args.voice_only,
+                    db_path=args.db_path,
+                )
+                print(
+                    f"CAST UPDATED: {updated_char['id']} -> status={updated_char['casting_status']} "
+                    f"pair={updated_char.get('bank_pair_id')} voice={updated_char.get('voice_id')}"
+                )
+                return 0
+            if args.movie_command == "approve":
+                status = approve_draft(args.draft, approved_by=args.approved_by)
+                print(
+                    f"DRAFT APPROVED: {args.draft.resolve()} "
+                    f"(by {status['approved_by']} at {status['approved_at']})."
+                )
+                return 0
+            if args.movie_command == "compile":
+                mres = compile_movie(
+                    args.draft,
+                    out_dir=args.out_dir,
+                    tts_cmd=args.tts_cmd,
+                    db_path=args.db_path,
+                    fps=args.fps,
+                    motion_backend=args.motion_backend,
+                    fail_motion_shots=args.fail_motion_shot,
+                )
+                print(
+                    f"COMPILED MOVIE PROJECT: {mres.project_path} "
+                    f"({mres.segment_count} segment(s), {len(mres.still_fallbacks)} disclosed still fallback(s))"
+                )
+                return 0
+            parser.error(f"Unknown movie subcommand: {args.movie_command}")
+            return 2
+
         if args.command == "compile":
+            if is_movie_draft(args.draft):
+                mres = compile_movie(
+                    args.draft,
+                    out_dir=args.out_dir,
+                    tts_cmd=args.tts_cmd,
+                    db_path=args.db_path,
+                )
+                print(
+                    f"COMPILED MOVIE PROJECT: {mres.project_path} "
+                    f"({mres.segment_count} segment(s), {len(mres.still_fallbacks)} disclosed still fallback(s))"
+                )
+                return 0
             res = compile_draft(
                 args.draft,
                 out_dir=args.out_dir,
@@ -640,10 +1307,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tts_cmd_override=args.tts_cmd,
                 gap_override=args.gap,
                 crossfade_override=True if args.crossfade else None,
+                db_path=args.db_path,
             )
             for issue in result.issues:
                 stream = sys.stderr if issue.level == "error" else sys.stdout
                 print(issue.format(), file=stream)
+
+            if result.evidence_paths:
+                print(f"Evidence crops ({len(result.evidence_paths)}):")
+                for ep in result.evidence_paths:
+                    print(f"  - {ep}")
 
             if result.ok:
                 print(
@@ -665,6 +1338,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gap_override=args.gap,
                 crossfade_override=True if args.crossfade else None,
                 strict_check=True,
+                db_path=args.db_path,
             )
             for w in plan.warnings:
                 print(w, file=sys.stderr)
@@ -682,6 +1356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tts_cmd_override=args.tts_cmd,
                 gap_override=args.gap,
                 crossfade_override=True if args.crossfade else None,
+                db_path=args.db_path,
             )
             return 0
 
@@ -692,6 +1367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gap_override=args.gap,
                 crossfade_override=True if args.crossfade else None,
                 strict_check=True,
+                db_path=args.db_path,
             )
             extracted = extract_frames(plan, out_dir=args.out_dir)
             print(f"Extracted {len(extracted)} verification frame(s):")
@@ -714,11 +1390,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (
         CaptureError,
         BankError,
+        ModelLockError,
+        PaintedCavityError,
+        ProjectOpsError,
+        ProviderConfigError,
+        LocalAIConfigError,
+        TailscaleConfigError,
         GenerationError,
         BuildError,
         FFmpegError,
         VerificationError,
         TTSError,
+        LocalTTSError,
         FontNotFoundError,
         FileNotFoundError,
     ) as exc:

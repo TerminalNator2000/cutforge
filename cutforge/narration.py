@@ -229,17 +229,32 @@ def prepare_segment_narration(
         if slice_bounds is not None
         else None
     )
-    prep_key = sha256_json(
-        {
-            "kind": "prepared_narration",
-            "source_hash": source_hash,
-            "slice": slice_dict,
-            "treatment": treatment_dict,
-            "sample_rate": AUDIO_SAMPLE_RATE,
-            "channels": AUDIO_CHANNELS,
-            "tool_version": __version__,
+    music_bed_path: Path | None = None
+    music_bed_dict: dict[str, object] | None = None
+    if segment.music_bed is not None:
+        mb_path = segment.resolve_music_bed_source(project.base_dir)
+        if mb_path is None or not mb_path.exists():
+            raise FileNotFoundError(
+                f"Music bed audio not found for segment '{segment.id}': {mb_path}"
+            )
+        music_bed_path = mb_path
+        music_bed_dict = {
+            "source_hash": sha256_file(mb_path),
+            "gain_db": round(segment.music_bed.gain_db, 4),
         }
-    )[:24]
+
+    prep_payload: dict[str, object] = {
+        "kind": "prepared_narration",
+        "source_hash": source_hash,
+        "slice": slice_dict,
+        "treatment": treatment_dict,
+        "sample_rate": AUDIO_SAMPLE_RATE,
+        "channels": AUDIO_CHANNELS,
+        "tool_version": __version__,
+    }
+    if music_bed_dict is not None:
+        prep_payload["music_bed"] = music_bed_dict
+    prep_key = sha256_json(prep_payload)[:24]
     prepared_path = narration_dir / f"prep_{segment.id}_{prep_key}.wav"
 
     from_cache = False
@@ -268,11 +283,26 @@ def prepare_segment_narration(
         if t_filter:
             af_parts.append(t_filter)
 
-    args: list[str] = ["-i", str(raw_audio_path), "-vn"]
-    if af_parts:
-        args.extend(["-af", ",".join(af_parts)])
-    args.extend(
-        [
+    if music_bed_path is not None and segment.music_bed is not None:
+        voice_chain = ",".join(af_parts) + "," if af_parts else ""
+        gain_db = float(segment.music_bed.gain_db)
+        fc = (
+            f"[0:a]{voice_chain}aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo[v];"
+            f"[1:a]aformat=sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=stereo,volume={gain_db:.2f}dB[m];"
+            f"[v][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+        )
+        args = [
+            "-i",
+            str(raw_audio_path),
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(music_bed_path),
+            "-vn",
+            "-filter_complex",
+            fc,
+            "-map",
+            "[aout]",
             "-ar",
             str(AUDIO_SAMPLE_RATE),
             "-ac",
@@ -283,7 +313,23 @@ def prepare_segment_narration(
             "wav",
             str(tmp_wav),
         ]
-    )
+    else:
+        args = ["-i", str(raw_audio_path), "-vn"]
+        if af_parts:
+            args.extend(["-af", ",".join(af_parts)])
+        args.extend(
+            [
+                "-ar",
+                str(AUDIO_SAMPLE_RATE),
+                "-ac",
+                str(AUDIO_CHANNELS),
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                str(tmp_wav),
+            ]
+        )
     run_ffmpeg(args, description=f"prepare narration ({segment.id})")
 
     dur = probe_duration(tmp_wav)

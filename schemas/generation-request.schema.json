@@ -9,7 +9,7 @@
   "properties": {
     "template": {
       "type": "string",
-      "enum": ["training", "behind-the-mask", "short", "reel"]
+      "enum": ["training", "behind-the-mask", "short", "reel", "longform"]
     },
     "title": {
       "type": "string",
@@ -29,7 +29,19 @@
     },
     "target_minutes": {
       "type": "number",
-      "exclusiveMinimum": 0
+      "exclusiveMinimum": 0,
+      "description": "Target runtime in minutes (15-30 min baseline; supports multi-hour videos such as 120 min / 2 hours)."
+    },
+    "webcam_clips": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Workstation webcam recording path(s) to weave into the generated video as presenter clips under AI/TTS narration."
+    },
+    "visual_gen": {
+      "type": "string",
+      "enum": ["local", "gemini"],
+      "default": "local",
+      "description": "Visual generator for non-webcam scenes: local deterministic slides/cards (default) or opt-in Gemini visual plates."
     },
     "presenter_id": {
       "type": "string",
@@ -65,7 +77,7 @@
         "properties": {
           "kind": {
             "type": "string",
-            "enum": ["screen_recording", "screenshot", "doc", "url", "clip", "audio"]
+            "enum": ["screen_recording", "screenshot", "doc", "url", "clip", "audio", "webcam"]
           },
           "path": { "type": "string", "minLength": 1 },
           "url": { "type": "string", "minLength": 1 },

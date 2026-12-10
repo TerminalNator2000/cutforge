@@ -392,30 +392,47 @@ class CutForgeV22RegistryAcceptanceTests(unittest.TestCase):
             self.assertEqual(exp_data["pairs"][0]["status"], "retired")
 
     def test_28_export_import_round_trip_and_seed_import(self) -> None:
-        """Acceptance Test 28: Export -> wipe -> import round-trip matches; seed import loads all 9 pairs."""
+        """Acceptance Test 28: Data-driven canonical seed import + export -> wipe -> import round-trip."""
         with tempfile.TemporaryDirectory(prefix="cutforge_t28_") as td:
             root = Path(td)
             db1 = root / "bank1" / "bank.db"
             db2 = root / "bank2" / "bank.db"
             seed_json = REPO_ROOT / "bank" / "bank.example.json"
+            seed_payload = json.loads(seed_json.read_text(encoding="utf-8"))
+            seed_pairs = seed_payload["pairs"]
+            expected_ids = sorted(p["id"] for p in seed_pairs)
+            expected_canon_ids = sorted(p["id"] for p in seed_pairs if p.get("canon") is True)
+            expected_uncast_ids = sorted(
+                p["id"]
+                for p in seed_pairs
+                if not (isinstance((p.get("voice") or {}).get("primary"), str) and (p.get("voice") or {})["primary"].strip())
+            )
+            self.assertGreater(len(expected_ids), 0, "Canonical seed bank/bank.example.json must not be empty")
+
             clip = generate_color_clip(root / "bank1" / "assets" / "fix.mp4", duration_seconds=5.0, color="0x112233")
             stub_tts = write_bank_stub_tts(root / "stub_tts.py")
             tts_cmd = f'"{sys.executable}" "{stub_tts}" --voice {{voice}} --speed {{speed}} --text-stdin --output {{out}}'
 
-            # Part A: Seed import from bank/bank.example.json
+            # Part A: Seed import from canonical bank/bank.example.json (count and IDs derived from file)
             r_seed = run_cli_env(["bank", "import", str(seed_json), "--db", str(db1)])
             self.assertEqual(r_seed.returncode, 0, f"Seed import failed:\n{r_seed.stderr}")
 
             seeded = list_characters(db_path=db1, include_retired=True)
-            self.assertEqual(len(seeded), 9, f"Expected 9 seed pairs, got {len(seeded)}")
+            seeded_ids = sorted(rec.id for rec, _ in seeded)
+            self.assertEqual(
+                len(seeded),
+                len(expected_ids),
+                f"Expected {len(expected_ids)} canonical seed pairs, got {len(seeded)}",
+            )
+            self.assertEqual(seeded_ids, expected_ids)
 
-            # Canon set on EXACTLY the two Behind the Mask pairs
+            # Canon matches exact canon flags from the canonical seed file
             canon_ids = sorted(rec.id for rec, _ in seeded if rec.canon)
-            self.assertEqual(canon_ids, ["btm-female-defender", "btm-masked-host"])
+            self.assertEqual(canon_ids, expected_canon_ids)
 
-            # All TO CONFIRM voices imported as NULL (None), never a guessed id
+            # All TO CONFIRM / null voices imported as NULL (None), never a guessed id
             uncast_ids = sorted(rec.id for rec, _ in seeded if rec.voice_id is None)
-            self.assertEqual(len(uncast_ids), 6)
+            self.assertEqual(uncast_ids, expected_uncast_ids)
             for rec, _ in seeded:
                 if rec.voice_name and "TO CONFIRM" in rec.voice_name:
                     self.assertIsNone(rec.voice_id, f"TO CONFIRM voice must be NULL for {rec.id}")

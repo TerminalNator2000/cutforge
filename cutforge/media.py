@@ -7,6 +7,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -45,6 +46,27 @@ class MediaInfo:
     is_image: bool
 
 
+def app_root_dir() -> Path:
+    """Return the CutForge installation root (exe directory when frozen, repo root from source)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def resolve_binary(name: str) -> str:
+    """Resolve a companion binary (e.g. ffmpeg, ffprobe) from the app folder before falling back to PATH."""
+    exe_name = f"{name}.exe" if (sys.platform == "win32" and not name.lower().endswith(".exe")) else name
+    roots: list[Path] = [app_root_dir()]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+    for root in roots:
+        for cand in (root / exe_name, root / "bin" / exe_name):
+            if cand.is_file():
+                return str(cand)
+    return name
+
+
 def run_ffmpeg(
     args: Sequence[str],
     *,
@@ -52,7 +74,7 @@ def run_ffmpeg(
     cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute ffmpeg with -y and stdin closed so it can never hang on prompts."""
-    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", *args]
+    cmd = [resolve_binary("ffmpeg"), "-hide_banner", "-nostdin", "-y", *args]
     try:
         proc = subprocess.run(
             cmd,
@@ -79,7 +101,7 @@ def run_ffprobe(
     description: str = "ffprobe",
 ) -> subprocess.CompletedProcess[str]:
     """Execute ffprobe with stdin closed."""
-    cmd = ["ffprobe", "-v", "error", *args]
+    cmd = [resolve_binary("ffprobe"), "-v", "error", *args]
     try:
         proc = subprocess.run(
             cmd,

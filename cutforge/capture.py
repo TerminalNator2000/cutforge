@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from .media import FFmpegError, MediaInfo, VerificationError, atomic_tmp_path, probe_media, run_ffmpeg
+from .media import FFmpegError, MediaInfo, VerificationError, atomic_tmp_path, probe_media, resolve_binary, run_ffmpeg
 
 
 DEFAULT_CAPTURE_WIDTH = 1920
@@ -328,10 +328,10 @@ def discover_devices(*, platform_key: str | None = None) -> DeviceInventory:
     """Enumerate available webcams and microphones on the current OS."""
     plat = platform_key or detect_platform_key()
     if plat == "windows":
-        out = _run_probe_cmd(["ffmpeg", "-hide_banner", "-nostdin", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+        out = _run_probe_cmd([resolve_binary("ffmpeg"), "-hide_banner", "-nostdin", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
         return parse_dshow_devices(out)
     if plat == "darwin":
-        out = _run_probe_cmd(["ffmpeg", "-hide_banner", "-nostdin", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
+        out = _run_probe_cmd([resolve_binary("ffmpeg"), "-hide_banner", "-nostdin", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
         return parse_avfoundation_devices(out)
 
     # Linux: V4L2 video + PulseAudio / ALSA audio
@@ -441,7 +441,7 @@ def build_capture_command(
     Capture never crops, scales, or stretches the camera feed — framing belongs
     to CutForge's visual treatments at build time.
     """
-    cmd: list[str] = ["ffmpeg", "-hide_banner", "-y"]
+    cmd: list[str] = [resolve_binary("ffmpeg"), "-hide_banner", "-y"]
     if not interactive_stop and duration is not None:
         cmd.append("-nostdin")
 
@@ -628,22 +628,76 @@ def extract_take_thumbnail(media_path: Path, clips_dir: Path) -> Path | None:
     return None
 
 
+def grab_take_frame(media_path: Path, timestamp_seconds: float, out_png: Path) -> Path:
+    """Extract a single full-resolution PNG frame at `timestamp_seconds` from a recorded take."""
+    resolved_src = media_path.resolve()
+    if not resolved_src.is_file():
+        raise CaptureError(f"Take file not found: {resolved_src}")
+    ts = max(0.0, float(timestamp_seconds))
+    try:
+        info = probe_media(resolved_src)
+        if info.duration is not None and info.duration > 0.05 and ts >= info.duration:
+            ts = max(0.0, info.duration - 0.05)
+    except FFmpegError:
+        pass
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    tmp_png = Path(f"{out_png}.tmp.png")
+    if tmp_png.exists():
+        tmp_png.unlink()
+    try:
+        run_ffmpeg(
+            [
+                "-ss",
+                f"{ts:.3f}",
+                "-i",
+                str(resolved_src),
+                "-frames:v",
+                "1",
+                "-f",
+                "image2",
+                str(tmp_png),
+            ],
+            description=f"grab frame at {ts:.2f}s from {resolved_src.name}",
+        )
+    except FFmpegError as exc:
+        tmp_png.unlink(missing_ok=True)
+        raise CaptureError(f"Failed to grab frame from {resolved_src.name}: {exc}") from exc
+    if not tmp_png.is_file() or tmp_png.stat().st_size == 0:
+        tmp_png.unlink(missing_ok=True)
+        raise CaptureError(f"Empty frame extracted from {resolved_src.name} at {ts:.2f}s.")
+    os.replace(tmp_png, out_png)
+    return out_png
+
+
 def _take_number_from_id(take_id: str) -> int:
     m = re.match(r"^take-(\d+)$", take_id.strip(), re.IGNORECASE)
     return int(m.group(1)) if m else 0
 
 
 class TakeRegistry:
-    """Persistent per-project take registry (`<project_dir>/clips/takes.json`).
+    """Persistent take registry (`<clips_dir>/takes.json`, per-project or per-character).
 
     Tracks take states (`kept` / `superseded`), thumbnail paths, provenance, and
     a monotonic `high_water_mark` so deleted take numbers are never reused.
     """
 
-    def __init__(self, project_path: Path) -> None:
-        self.project_path = project_path.resolve()
-        self.project_dir = self.project_path.parent
-        self.clips_dir = self.project_dir / "clips"
+    def __init__(
+        self,
+        project_path: Path | None = None,
+        *,
+        clips_dir: Path | None = None,
+        base_dir: Path | None = None,
+    ) -> None:
+        if project_path is not None:
+            self.project_path: Path | None = project_path.resolve()
+            self.project_dir = self.project_path.parent
+            self.clips_dir = (clips_dir.resolve() if clips_dir is not None else (self.project_dir / "clips"))
+        elif clips_dir is not None:
+            self.project_path = None
+            self.clips_dir = clips_dir.resolve()
+            self.project_dir = base_dir.resolve() if base_dir is not None else self.clips_dir.parent
+        else:
+            raise CaptureError("TakeRegistry requires either project_path or clips_dir.")
         self.registry_path = self.clips_dir / TAKES_REGISTRY_FILENAME
 
     def _load_raw(self) -> dict[str, Any]:
@@ -708,11 +762,19 @@ class TakeRegistry:
                 thumb = self.clips_dir / THUMBS_DIRNAME / f"{tid}.png"
                 if not thumb.is_file():
                     extract_take_thumbnail(mp4, self.clips_dir)
+                try:
+                    rel_mp4 = mp4.relative_to(self.project_dir).as_posix()
+                except ValueError:
+                    rel_mp4 = f"clips/{mp4.name}"
+                try:
+                    rel_thumb = thumb.relative_to(self.project_dir).as_posix() if thumb.is_file() else None
+                except ValueError:
+                    rel_thumb = f"clips/{THUMBS_DIRNAME}/{tid}.png" if thumb.is_file() else None
                 entry = {
                     "id": tid,
                     "filename": mp4.name,
-                    "relative_path": f"clips/{mp4.name}",
-                    "thumbnail_rel": f"clips/{THUMBS_DIRNAME}/{tid}.png" if thumb.is_file() else None,
+                    "relative_path": rel_mp4,
+                    "thumbnail_rel": rel_thumb,
                     "state": "kept",
                     "superseded_by": None,
                     "duration": dur,
@@ -754,11 +816,19 @@ class TakeRegistry:
 
         thumb = extract_take_thumbnail(result.output_path, self.clips_dir)
         prov = result.provenance
+        try:
+            default_rel_mp4 = result.output_path.relative_to(self.project_dir).as_posix()
+        except ValueError:
+            default_rel_mp4 = f"clips/{result.output_path.name}"
+        try:
+            rel_thumb = thumb.relative_to(self.project_dir).as_posix() if thumb and thumb.is_file() else None
+        except ValueError:
+            rel_thumb = f"clips/{THUMBS_DIRNAME}/{tid}.png" if thumb and thumb.is_file() else None
         entry = {
             "id": tid,
             "filename": result.output_path.name,
-            "relative_path": result.relative_path or f"clips/{result.output_path.name}",
-            "thumbnail_rel": f"clips/{THUMBS_DIRNAME}/{tid}.png" if thumb and thumb.is_file() else None,
+            "relative_path": result.relative_path or default_rel_mp4,
+            "thumbnail_rel": rel_thumb,
             "state": "kept",
             "superseded_by": None,
             "duration": prov.actual_duration,
@@ -1226,7 +1296,9 @@ class CaptureSession:
     def __init__(
         self,
         *,
-        project_path: Path,
+        project_path: Path | None = None,
+        clips_dir: Path | None = None,
+        base_dir: Path | None = None,
         camera_selector: str | int | None = None,
         mic_selector: str | int | None = None,
         width: int = DEFAULT_CAPTURE_WIDTH,
@@ -1237,16 +1309,28 @@ class CaptureSession:
         hard_timeout: float = DEFAULT_HARD_TIMEOUT_SECONDS,
         platform_key: str | None = None,
     ) -> None:
-        resolved_proj = project_path.resolve()
-        if not resolved_proj.is_file():
-            raise CaptureError(f"Project file not found: {resolved_proj}")
         if width <= 0 or height <= 0 or fps <= 0:
             raise CaptureError("width, height, and fps must be positive integers.")
 
-        self.project_path = resolved_proj
-        self.clips_dir = resolved_proj.parent / "clips"
+        if project_path is not None:
+            resolved_proj = project_path.resolve()
+            if not resolved_proj.is_file():
+                raise CaptureError(f"Project file not found: {resolved_proj}")
+            self.project_path: Path | None = resolved_proj
+            self.base_dir = resolved_proj.parent
+            self.clips_dir = resolved_proj.parent / "clips"
+        elif clips_dir is not None:
+            self.project_path = None
+            self.clips_dir = clips_dir.resolve()
+            self.base_dir = base_dir.resolve() if base_dir is not None else self.clips_dir.parent
+        else:
+            raise CaptureError("CaptureSession requires either project_path or clips_dir.")
+
         self.final_path = next_take_path(self.clips_dir)
-        self.relative_path = self.final_path.relative_to(resolved_proj.parent).as_posix()
+        try:
+            self.relative_path = self.final_path.relative_to(self.base_dir).as_posix()
+        except ValueError:
+            self.relative_path = self.final_path.name
         self.take_id = self.final_path.stem
         self.tmp_path = atomic_tmp_path(self.final_path)
         self.width = width
@@ -1429,13 +1513,19 @@ class CaptureSession:
                 provenance=prov,
                 interrupted=interrupted,
             )
-            TakeRegistry(self.project_path).register_take(result, supersedes_id=self.retake_of)
+            TakeRegistry(
+                self.project_path,
+                clips_dir=self.clips_dir,
+                base_dir=self.base_dir,
+            ).register_take(result, supersedes_id=self.retake_of)
             return result
 
 
 def start_capture_session(
     *,
-    project_path: Path,
+    project_path: Path | None = None,
+    clips_dir: Path | None = None,
+    base_dir: Path | None = None,
     camera_selector: str | int | None = None,
     mic_selector: str | int | None = None,
     width: int = DEFAULT_CAPTURE_WIDTH,
@@ -1447,6 +1537,8 @@ def start_capture_session(
     """Create and start a live `CaptureSession` backed by the CutForge capture engine."""
     session = CaptureSession(
         project_path=project_path,
+        clips_dir=clips_dir,
+        base_dir=base_dir,
         camera_selector=camera_selector,
         mic_selector=mic_selector,
         width=width,

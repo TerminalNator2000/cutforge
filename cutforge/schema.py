@@ -23,6 +23,7 @@ THEMES: dict[str, str] = {
 }
 
 VALID_VISUAL_MODES: tuple[str, ...] = ("loop", "stretch", "still")
+VALID_SPEAKING_MODES: tuple[str, ...] = ("auto", "plate", "passthrough")
 VALID_CROP_PRESETS: tuple[str, ...] = ("full", "tight_center", "tight_left", "tight_right")
 VALID_ZOOM_MODES: tuple[str, ...] = ("none", "push_in", "pull_out")
 VALID_PLACEMENT_ANCHORS: tuple[str, ...] = ("center", "left_third", "right_third", "custom")
@@ -245,6 +246,19 @@ class CardSpec:
 
 
 @dataclass(frozen=True)
+class MusicBedSpec:
+    source: str
+    gain_db: float = -22.0
+
+    def resolve_path(self, base_dir: Path) -> Path:
+        p = Path(self.source)
+        return p if p.is_absolute() else (base_dir / p)
+
+    def to_cache_dict(self) -> dict[str, Any]:
+        return {"source": self.source, "gain_db": round(float(self.gain_db), 3)}
+
+
+@dataclass(frozen=True)
 class SegmentSpec:
     id: str
     visual: VisualSpec
@@ -259,12 +273,27 @@ class SegmentSpec:
     treatment: TreatmentSpec | None = None
     visual_treatment: VisualTreatmentSpec | None = None
     cards: tuple[CardSpec, ...] = ()
+    speaking: bool = False
+    presenter_id: str | None = None
+    character: str | None = None
+    speaking_mode: str = "auto"  # "auto" | "plate" | "passthrough"
+    speaking_animate: bool = True
+    speaking_painted_cavity: bool | None = None
+    music_bed: MusicBedSpec | None = None
+    still_fallback: bool = False
+    scene_id: str | None = None
+    shot_kind: str | None = None
 
     def resolve_narration_audio(self, base_dir: Path) -> Path | None:
         if not self.narration_audio:
             return None
         p = Path(self.narration_audio)
         return p if p.is_absolute() else (base_dir / p)
+
+    def resolve_music_bed_source(self, base_dir: Path) -> Path | None:
+        if self.music_bed is None:
+            return None
+        return self.music_bed.resolve_path(base_dir)
 
     def resolve_timings_path(self, base_dir: Path) -> Path | None:
         if not self.timings:
@@ -302,6 +331,10 @@ class ProjectSpec:
     fps: int
     segments: tuple[SegmentSpec, ...]
     loop_guard: LoopGuardSpec = field(default_factory=LoopGuardSpec)
+    presenter_id: str | None = None
+    character: str | None = None
+    movie_meta: dict[str, Any] | None = None
+    generation_meta: dict[str, Any] | None = None
     timings_files: dict[Path, TimingsFile] = field(default_factory=dict, repr=False)
     raw_data: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -1333,6 +1366,71 @@ def load_project(
         # Visual treatment
         visual_treatment = _parse_visual_treatment(seg_raw.get("visual_treatment"), loc, issues)
 
+        # Speaking-shot properties (v2.7)
+        speaking_val = False
+        if "speaking" in seg_raw and seg_raw["speaking"] is not None:
+            if not isinstance(seg_raw["speaking"], bool):
+                issues.append(ValidationIssue("error", f"{loc}.speaking", "'speaking' must be a boolean."))
+            else:
+                speaking_val = seg_raw["speaking"]
+
+        seg_presenter_id: str | None = None
+        raw_pid = seg_raw.get("presenter_id") if seg_raw.get("presenter_id") is not None else seg_raw.get("character_id")
+        if raw_pid is not None:
+            if not isinstance(raw_pid, str) or not raw_pid.strip():
+                issues.append(ValidationIssue("error", f"{loc}.presenter_id", "'presenter_id' must be a non-empty string."))
+            else:
+                seg_presenter_id = raw_pid.strip()
+
+        seg_character: str | None = None
+        raw_char = seg_raw.get("character") if seg_raw.get("character") is not None else seg_raw.get("character_name")
+        if raw_char is not None:
+            if not isinstance(raw_char, str) or not raw_char.strip():
+                issues.append(ValidationIssue("error", f"{loc}.character", "'character' must be a non-empty string."))
+            else:
+                seg_character = raw_char.strip()
+
+        speaking_mode = "auto"
+        if "speaking_mode" in seg_raw and seg_raw["speaking_mode"] is not None:
+            raw_sm = seg_raw["speaking_mode"]
+            if not isinstance(raw_sm, str) or raw_sm not in VALID_SPEAKING_MODES:
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.speaking_mode",
+                        f"Invalid speaking_mode {raw_sm!r}; expected one of: {', '.join(VALID_SPEAKING_MODES)}.",
+                    )
+                )
+            else:
+                speaking_mode = raw_sm
+
+        speaking_animate = True
+        if "speaking_animate" in seg_raw and seg_raw["speaking_animate"] is not None:
+            if not isinstance(seg_raw["speaking_animate"], bool):
+                issues.append(
+                    ValidationIssue("error", f"{loc}.speaking_animate", "'speaking_animate' must be a boolean.")
+                )
+            else:
+                speaking_animate = seg_raw["speaking_animate"]
+
+        speaking_painted_cavity: bool | None = None
+        raw_pc = (
+            seg_raw.get("speaking_painted_cavity")
+            if "speaking_painted_cavity" in seg_raw
+            else seg_raw.get("painted_cavity")
+        )
+        if raw_pc is not None:
+            if not isinstance(raw_pc, bool):
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.speaking_painted_cavity",
+                        "'speaking_painted_cavity' must be a boolean.",
+                    )
+                )
+            else:
+                speaking_painted_cavity = raw_pc
+
         # Theme
         theme = seg_raw.get("theme")
         if not isinstance(theme, str) or theme not in THEMES:
@@ -1444,6 +1542,40 @@ def load_project(
                     )
                 )
 
+        # Optional per-segment music bed & movie metadata (v2.8)
+        music_bed_spec: MusicBedSpec | None = None
+        raw_mb = seg_raw.get("music_bed")
+        if raw_mb is not None:
+            if not isinstance(raw_mb, dict):
+                issues.append(ValidationIssue("error", f"{loc}.music_bed", "'music_bed' must be an object."))
+            else:
+                mb_src = raw_mb.get("source")
+                mb_gain = raw_mb.get("gain_db", -22.0)
+                if not isinstance(mb_src, str) or not mb_src.strip():
+                    issues.append(ValidationIssue("error", f"{loc}.music_bed.source", "'music_bed.source' must be a non-empty string."))
+                else:
+                    mb_path = Path(mb_src.strip())
+                    if not mb_path.is_absolute():
+                        mb_path = base_dir / mb_path
+                    if not mb_path.is_file():
+                        issues.append(
+                            ValidationIssue(
+                                "error",
+                                f"{loc}.music_bed.source",
+                                f"Music bed file not found: {mb_src} (resolved: {mb_path})",
+                            )
+                        )
+                    if not _is_number(mb_gain) or float(mb_gain) > 0.0 or float(mb_gain) < -60.0:
+                        issues.append(
+                            ValidationIssue("error", f"{loc}.music_bed.gain_db", "'music_bed.gain_db' must be in [-60.0, 0.0].")
+                        )
+                        mb_gain = -22.0
+                    music_bed_spec = MusicBedSpec(source=mb_src.strip(), gain_db=float(mb_gain))
+
+        still_fallback_val = bool(seg_raw.get("still_fallback", False))
+        scene_id_val = str(seg_raw["scene_id"]).strip() if isinstance(seg_raw.get("scene_id"), str) and seg_raw["scene_id"].strip() else None
+        shot_kind_val = str(seg_raw["shot_kind"]).strip() if isinstance(seg_raw.get("shot_kind"), str) and seg_raw["shot_kind"].strip() else None
+
         parsed_segments.append(
             SegmentSpec(
                 id=seg_id,
@@ -1465,8 +1597,30 @@ def load_project(
                 treatment=treatment_spec,
                 visual_treatment=visual_treatment,
                 cards=tuple(parsed_cards),
+                speaking=speaking_val,
+                presenter_id=seg_presenter_id,
+                character=seg_character,
+                speaking_mode=speaking_mode,
+                speaking_animate=speaking_animate,
+                speaking_painted_cavity=speaking_painted_cavity,
+                music_bed=music_bed_spec,
+                still_fallback=still_fallback_val,
+                scene_id=scene_id_val,
+                shot_kind=shot_kind_val,
             )
         )
+
+    proj_presenter_id: str | None = None
+    if isinstance(raw.get("presenter_id"), str) and raw["presenter_id"].strip():
+        proj_presenter_id = raw["presenter_id"].strip()
+
+    proj_character: str | None = None
+    raw_pchar = raw.get("character") if raw.get("character") is not None else raw.get("character_name")
+    if isinstance(raw_pchar, str) and raw_pchar.strip():
+        proj_character = raw_pchar.strip()
+
+    proj_movie_meta = raw.get("movie") if isinstance(raw.get("movie"), dict) else None
+    proj_gen_meta = raw.get("generation") if isinstance(raw.get("generation"), dict) else None
 
     spec = ProjectSpec(
         project_path=resolved_path,
@@ -1482,6 +1636,10 @@ def load_project(
         fps=fps,
         segments=tuple(parsed_segments),
         loop_guard=loop_guard,
+        presenter_id=proj_presenter_id,
+        character=proj_character,
+        movie_meta=proj_movie_meta,
+        generation_meta=proj_gen_meta,
         timings_files=valid_timings_files,
         raw_data=raw,
     )

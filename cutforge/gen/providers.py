@@ -17,6 +17,18 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from ..local_ai import (
+    probe_lmstudio,
+    probe_ollama,
+    resolve_lmstudio_settings,
+    resolve_ollama_settings,
+)
+from ..provider_config import (
+    DEFAULT_MUSE_BASE_URL,
+    DEFAULT_OPENAI_BASE_URL,
+    build_vertex_generate_url,
+    resolve_provider_key,
+)
 from .models import (
     DEFAULT_PROVIDER,
     GenerationError,
@@ -36,6 +48,9 @@ DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-6"
 DEFAULT_CLAUDE_BASE_URL = "https://api.anthropic.com"
 ANTHROPIC_API_VERSION = "2023-06-01"
+
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_MUSE_MODEL = "muse-default"
 
 
 class ProviderError(GenerationError):
@@ -223,6 +238,7 @@ class BaseProvider:
         *,
         repair_errors: list[str] | None = None,
         previous_raw: str | None = None,
+        user_message_override: str | None = None,
     ) -> ProviderResult:
         raise NotImplementedError
 
@@ -237,16 +253,21 @@ class GeminiProvider(BaseProvider):
         self.base_url = (base_url or os.environ.get("CUTFORGE_GEMINI_BASE_URL") or DEFAULT_GEMINI_BASE_URL).rstrip("/")
 
     def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
-        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        if api_key:
-            return {"x-goog-api-key": api_key}, (api_key,)
-        access_token = os.environ.get("GEMINI_ACCESS_TOKEN")
-        if access_token:
-            return {"Authorization": f"Bearer {access_token}"}, (access_token,)
-        raise ProviderAuthError(
-            "Gemini credentials not found. Provision Gemini in your environment or set "
-            "GEMINI_API_KEY (or GOOGLE_API_KEY / GEMINI_ACCESS_TOKEN), or use --provider mock / --provider claude."
-        )
+        resolved = resolve_provider_key("gemini")
+        if not resolved.configured or not resolved.api_key:
+            raise ProviderAuthError(
+                "Gemini is not configured (no API key found). Open Settings -> API Keys "
+                "or run `cutforge config set-key gemini` (or set GEMINI_API_KEY). "
+                "Generation refused — CutForge never silently falls back to mock."
+            )
+        if resolved.source == "from Settings" and resolved.last_test_ok is False:
+            raise ProviderAuthError(
+                f"Gemini connection test currently fails ({resolved.last_test_message or 'invalid key'}). "
+                "Update and test your key in Settings -> API Keys before generating."
+            )
+        if resolved.is_bearer_token:
+            return {"Authorization": f"Bearer {resolved.api_key}"}, (resolved.api_key,)
+        return {"x-goog-api-key": resolved.api_key}, (resolved.api_key,)
 
     def generate(
         self,
@@ -255,15 +276,23 @@ class GeminiProvider(BaseProvider):
         *,
         repair_errors: list[str] | None = None,
         previous_raw: str | None = None,
+        user_message_override: str | None = None,
     ) -> ProviderResult:
         auth_headers, secrets = self._resolve_auth_headers()
         url = f"{self.base_url}/v1beta/models/{self.model}:generateContent"
-        user_msg = _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        user_msg = (
+            user_message_override
+            if user_message_override is not None
+            else _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        )
 
+        gen_cfg: dict[str, Any] = {"responseMimeType": "application/json"}
+        if request.target_minutes > 6.0:
+            gen_cfg["maxOutputTokens"] = 32768
         payload = {
             "systemInstruction": {"parts": [{"text": system_template}]},
             "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
-            "generationConfig": {"responseMimeType": "application/json"},
+            "generationConfig": gen_cfg,
         }
         data = _post_json_with_retry(url, auth_headers, payload, secrets_to_redact=secrets)
 
@@ -306,15 +335,22 @@ class ClaudeProvider(BaseProvider):
         self.base_url = (base_url or os.environ.get("CUTFORGE_CLAUDE_BASE_URL") or DEFAULT_CLAUDE_BASE_URL).rstrip("/")
 
     def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
+        resolved = resolve_provider_key("claude")
+        if not resolved.configured or not resolved.api_key:
             raise ProviderAuthError(
-                "ANTHROPIC_API_KEY is not set in the environment. Set ANTHROPIC_API_KEY or use --provider gemini / mock."
+                "Claude (Anthropic) is not configured (no API key found). Open Settings -> API Keys "
+                "or run `cutforge config set-key claude` (or set ANTHROPIC_API_KEY). "
+                "Generation refused — CutForge never silently falls back to mock."
+            )
+        if resolved.source == "from Settings" and resolved.last_test_ok is False:
+            raise ProviderAuthError(
+                f"Claude (Anthropic) connection test currently fails ({resolved.last_test_message or 'invalid key'}). "
+                "Update and test your key in Settings -> API Keys before generating."
             )
         return {
-            "x-api-key": api_key,
+            "x-api-key": resolved.api_key,
             "anthropic-version": ANTHROPIC_API_VERSION,
-        }, (api_key,)
+        }, (resolved.api_key,)
 
     def generate(
         self,
@@ -323,14 +359,20 @@ class ClaudeProvider(BaseProvider):
         *,
         repair_errors: list[str] | None = None,
         previous_raw: str | None = None,
+        user_message_override: str | None = None,
     ) -> ProviderResult:
         auth_headers, secrets = self._resolve_auth_headers()
         url = f"{self.base_url}/v1/messages"
-        user_msg = _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        user_msg = (
+            user_message_override
+            if user_message_override is not None
+            else _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        )
 
+        max_toks = 16384 if request.target_minutes > 6.0 else 8192
         payload = {
             "model": self.model,
-            "max_tokens": 8192,
+            "max_tokens": max_toks,
             "system": system_template,
             "messages": [{"role": "user", "content": user_msg}],
         }
@@ -350,6 +392,565 @@ class ClaudeProvider(BaseProvider):
             "output_tokens": out_tok,
             "total_tokens": in_tok + out_tok,
         }
+
+        parsed, parse_err = _extract_json_object(raw_text)
+        return ProviderResult(
+            raw_text=redact_secrets(raw_text, secrets),
+            parsed=parsed,
+            parse_error=redact_secrets(parse_err, secrets) if parse_err else None,
+            provider=self.name,
+            model=self.model,
+            usage=usage,
+        )
+
+
+class OpenAIProvider(BaseProvider):
+    """OpenAI ChatGPT Chat Completions REST provider (`--provider openai`)."""
+
+    name = "openai"
+
+    def __init__(self, *, model: str | None = None, base_url: str | None = None) -> None:
+        resolved = resolve_provider_key("openai")
+        self.model = model or os.environ.get("CUTFORGE_OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
+        self.base_url = (base_url or resolved.base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+
+    def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
+        resolved = resolve_provider_key("openai")
+        if not resolved.configured or not resolved.api_key:
+            raise ProviderAuthError(
+                "ChatGPT (OpenAI) is not configured (no API key found). Open Settings -> API Keys "
+                "or run `cutforge config set-key openai` (or set OPENAI_API_KEY). "
+                "Generation refused — CutForge never silently falls back to mock."
+            )
+        if resolved.source == "from Settings" and resolved.last_test_ok is False:
+            raise ProviderAuthError(
+                f"ChatGPT (OpenAI) connection test currently fails ({resolved.last_test_message or 'invalid key'}). "
+                "Update and test your key in Settings -> API Keys before generating."
+            )
+        return {"Authorization": f"Bearer {resolved.api_key}"}, (resolved.api_key,)
+
+    def generate(
+        self,
+        request: GenerationRequest,
+        system_template: str,
+        *,
+        repair_errors: list[str] | None = None,
+        previous_raw: str | None = None,
+        user_message_override: str | None = None,
+    ) -> ProviderResult:
+        auth_headers, secrets = self._resolve_auth_headers()
+        url = f"{self.base_url}/v1/chat/completions"
+        user_msg = (
+            user_message_override
+            if user_message_override is not None
+            else _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        )
+        payload = {
+            "model": self.model,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_template},
+                {"role": "user", "content": user_msg},
+            ],
+        }
+        data = _post_json_with_retry(url, auth_headers, payload, secrets_to_redact=secrets)
+        choices = data.get("choices") or []
+        raw_text = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg.get("content"), str):
+                raw_text = msg["content"].strip()
+        u_raw = data.get("usage") or {}
+        in_tok = int(u_raw.get("prompt_tokens") or 0)
+        out_tok = int(u_raw.get("completion_tokens") or 0)
+        usage = {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": int(u_raw.get("total_tokens") or (in_tok + out_tok)),
+        }
+        parsed, parse_err = _extract_json_object(raw_text)
+        return ProviderResult(
+            raw_text=redact_secrets(raw_text, secrets),
+            parsed=parsed,
+            parse_error=redact_secrets(parse_err, secrets) if parse_err else None,
+            provider=self.name,
+            model=self.model,
+            usage=usage,
+        )
+
+
+class MuseProvider(BaseProvider):
+    """Muse REST provider (`--provider muse`) with configurable Base URL."""
+
+    name = "muse"
+
+    def __init__(self, *, model: str | None = None, base_url: str | None = None) -> None:
+        resolved = resolve_provider_key("muse")
+        self.model = model or os.environ.get("CUTFORGE_MUSE_MODEL") or DEFAULT_MUSE_MODEL
+        self.base_url = (base_url or resolved.base_url or DEFAULT_MUSE_BASE_URL).rstrip("/")
+
+    def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
+        resolved = resolve_provider_key("muse")
+        if not resolved.configured or not resolved.api_key:
+            raise ProviderAuthError(
+                "Muse is not configured (no API key found). Open Settings -> API Keys "
+                "or run `cutforge config set-key muse` (or set MUSE_API_KEY). "
+                "Generation refused — CutForge never silently falls back to mock."
+            )
+        if resolved.source == "from Settings" and resolved.last_test_ok is False:
+            raise ProviderAuthError(
+                f"Muse connection test currently fails ({resolved.last_test_message or 'invalid key'}). "
+                "Update and test your key in Settings -> API Keys before generating."
+            )
+        return {"Authorization": f"Bearer {resolved.api_key}"}, (resolved.api_key,)
+
+    def generate(
+        self,
+        request: GenerationRequest,
+        system_template: str,
+        *,
+        repair_errors: list[str] | None = None,
+        previous_raw: str | None = None,
+        user_message_override: str | None = None,
+    ) -> ProviderResult:
+        auth_headers, secrets = self._resolve_auth_headers()
+        url = f"{self.base_url}/v1/chat/completions"
+        user_msg = (
+            user_message_override
+            if user_message_override is not None
+            else _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        )
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_template},
+                {"role": "user", "content": user_msg},
+            ],
+        }
+        data = _post_json_with_retry(url, auth_headers, payload, secrets_to_redact=secrets)
+        choices = data.get("choices") or []
+        raw_text = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg.get("content"), str):
+                raw_text = msg["content"].strip()
+        u_raw = data.get("usage") or {}
+        in_tok = int(u_raw.get("prompt_tokens") or 0)
+        out_tok = int(u_raw.get("completion_tokens") or 0)
+        usage = {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": int(u_raw.get("total_tokens") or (in_tok + out_tok)),
+        }
+        parsed, parse_err = _extract_json_object(raw_text)
+        return ProviderResult(
+            raw_text=redact_secrets(raw_text, secrets),
+            parsed=parsed,
+            parse_error=redact_secrets(parse_err, secrets) if parse_err else None,
+            provider=self.name,
+            model=self.model,
+            usage=usage,
+        )
+
+
+class OllamaProvider(BaseProvider):
+    """Local zero-API-key Ollama provider (`--provider ollama`) via /api/chat."""
+
+    name = "ollama"
+
+    def __init__(self, *, model: str | None = None, base_url: str | None = None) -> None:
+        eff = resolve_ollama_settings()
+        self.base_url = (base_url or eff["base_url"]).rstrip("/")
+        self.model = (model or eff["model"] or "").strip()
+
+    def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
+        probe = probe_ollama(base_url=self.base_url)
+        if not probe["reachable"]:
+            raise ProviderAuthError(
+                f"Ollama is not running at {self.base_url}. {probe['message']} "
+                "Generation refused — CutForge never silently falls back to mock."
+            )
+        if not probe["ready"]:
+            raise ProviderAuthError(
+                f"Ollama is running at {self.base_url} but has no models installed. "
+                "Run `ollama pull qwen2.5:7b` (or select an installed model in Settings -> Local AI)."
+            )
+        if not self.model:
+            self.model = str(probe.get("selected_model") or probe["models"][0])
+        return {}, ()
+
+    def generate(
+        self,
+        request: GenerationRequest,
+        system_template: str,
+        *,
+        repair_errors: list[str] | None = None,
+        previous_raw: str | None = None,
+        user_message_override: str | None = None,
+    ) -> ProviderResult:
+        auth_headers, secrets = self._resolve_auth_headers()
+        url = f"{self.base_url}/api/chat"
+        user_msg = (
+            user_message_override
+            if user_message_override is not None
+            else _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        )
+        think_flag = os.environ.get("CUTFORGE_OLLAMA_THINK", "").strip().lower() in ("1", "true", "yes")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "think": think_flag,
+            "format": "json",
+            "messages": [
+                {"role": "system", "content": system_template},
+                {"role": "user", "content": user_msg},
+            ],
+            "options": {"temperature": 0.3},
+        }
+        try:
+            data = _post_json_with_retry(
+                url,
+                auth_headers,
+                payload,
+                secrets_to_redact=secrets,
+                read_timeout=300.0,
+            )
+        except ProviderError as exc:
+            if "HTTP 400" in str(exc) and "think" in str(exc).lower():
+                payload_no_think = {k: v for k, v in payload.items() if k != "think"}
+                data = _post_json_with_retry(
+                    url,
+                    auth_headers,
+                    payload_no_think,
+                    secrets_to_redact=secrets,
+                    read_timeout=300.0,
+                )
+            else:
+                raise
+        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+        raw_text = str(msg.get("content") or data.get("response") or "").strip()
+        in_tok = int(data.get("prompt_eval_count") or 0)
+        out_tok = int(data.get("eval_count") or 0)
+        usage = {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+        }
+        parsed, parse_err = _extract_json_object(raw_text)
+        return ProviderResult(
+            raw_text=redact_secrets(raw_text, secrets),
+            parsed=parsed,
+            parse_error=redact_secrets(parse_err, secrets) if parse_err else None,
+            provider=self.name,
+            model=self.model,
+            usage=usage,
+        )
+
+
+class LMStudioProvider(BaseProvider):
+    """Local zero-API-key LM Studio provider (`--provider lmstudio`) via OpenAI-compatible /v1/chat/completions."""
+
+    name = "lmstudio"
+
+    def __init__(self, *, model: str | None = None, base_url: str | None = None) -> None:
+        eff = resolve_lmstudio_settings()
+        self.base_url = (base_url or eff["base_url"]).rstrip("/")
+        self.model = (model or eff["model"] or "").strip()
+
+    def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
+        probe = probe_lmstudio(base_url=self.base_url)
+        if not probe["reachable"]:
+            raise ProviderAuthError(
+                f"LM Studio server is not running at {self.base_url}. {probe['message']} "
+                "Generation refused — CutForge never silently falls back to mock."
+            )
+        if not probe["ready"]:
+            raise ProviderAuthError(
+                f"LM Studio server is running at {self.base_url} but has no model loaded. "
+                "Load a model in LM Studio's Local Server tab before generating."
+            )
+        if not self.model:
+            self.model = str(probe.get("selected_model") or probe["models"][0])
+        return {}, ()
+
+    def generate(
+        self,
+        request: GenerationRequest,
+        system_template: str,
+        *,
+        repair_errors: list[str] | None = None,
+        previous_raw: str | None = None,
+        user_message_override: str | None = None,
+    ) -> ProviderResult:
+        auth_headers, secrets = self._resolve_auth_headers()
+        url = f"{self.base_url}/v1/chat/completions"
+        user_msg = (
+            user_message_override
+            if user_message_override is not None
+            else _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        )
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.3,
+            "messages": [
+                {"role": "system", "content": system_template},
+                {"role": "user", "content": user_msg},
+            ],
+        }
+        data = _post_json_with_retry(
+            url,
+            auth_headers,
+            payload,
+            secrets_to_redact=secrets,
+            read_timeout=300.0,
+        )
+        choices = data.get("choices") or []
+        raw_text = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg.get("content"), str):
+                raw_text = msg["content"].strip()
+        u_raw = data.get("usage") or {}
+        in_tok = int(u_raw.get("prompt_tokens") or 0)
+        out_tok = int(u_raw.get("completion_tokens") or 0)
+        usage = {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": int(u_raw.get("total_tokens") or (in_tok + out_tok)),
+        }
+        parsed, parse_err = _extract_json_object(raw_text)
+        return ProviderResult(
+            raw_text=redact_secrets(raw_text, secrets),
+            parsed=parsed,
+            parse_error=redact_secrets(parse_err, secrets) if parse_err else None,
+            provider=self.name,
+            model=self.model,
+            usage=usage,
+        )
+
+
+class AMDCloudProvider(BaseProvider):
+    """Remote OpenAI-compatible chat-completions provider for the owner's AMD Developer Cloud instance."""
+
+    name = "amd-cloud"
+
+    def __init__(self, *, model: str | None = None, base_url: str | None = None) -> None:
+        resolved = resolve_provider_key("amd-cloud")
+        self.base_url = (base_url or resolved.base_url or "").rstrip("/")
+        self.model = (model or resolved.model or "").strip()
+
+    def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
+        resolved = resolve_provider_key("amd-cloud")
+        eff_url = (self.base_url or resolved.base_url or "").rstrip("/")
+        eff_model = (self.model or resolved.model or "").strip()
+        missing: list[str] = []
+        if not eff_url:
+            missing.append("Base URL")
+        if not eff_model:
+            missing.append("Model")
+        if missing:
+            raise ProviderAuthError(
+                f"AMD Cloud is not configured (missing: {', '.join(missing)}). "
+                "Configure Base URL and Model (plus optional API Key if your server requires one) "
+                "in Settings -> API Keys or via `cutforge config set-cloud amd-cloud --url <url> --model <model>`. "
+                "Alternatives you can pick instead: ollama, lmstudio, google-cloud, gemini, claude, openai, muse. "
+                "Generation refused — CutForge never silently substitutes another provider."
+            )
+        if resolved.source == "from Settings" and resolved.last_test_ok is False:
+            raise ProviderAuthError(
+                f"AMD Cloud connection test currently fails ({resolved.last_test_message or 'unreachable'}). "
+                f"Fix your AMD Developer Cloud endpoint ({eff_url}) and click Test Connection in Settings -> API Keys, "
+                "or pick another provider (ollama, lmstudio, google-cloud, gemini, claude, openai, muse)."
+            )
+        self.base_url = eff_url
+        self.model = eff_model
+        if resolved.api_key:
+            return {"Authorization": f"Bearer {resolved.api_key}"}, (resolved.api_key,)
+        return {}, ()
+
+    def generate(
+        self,
+        request: GenerationRequest,
+        system_template: str,
+        *,
+        repair_errors: list[str] | None = None,
+        previous_raw: str | None = None,
+        user_message_override: str | None = None,
+    ) -> ProviderResult:
+        auth_headers, secrets = self._resolve_auth_headers()
+        url = f"{self.base_url}/v1/chat/completions"
+        user_msg = (
+            user_message_override
+            if user_message_override is not None
+            else _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        )
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.3,
+            "messages": [
+                {"role": "system", "content": system_template},
+                {"role": "user", "content": user_msg},
+            ],
+        }
+        try:
+            data = _post_json_with_retry(
+                url,
+                auth_headers,
+                payload,
+                secrets_to_redact=secrets,
+                read_timeout=300.0,
+            )
+        except ProviderError as exc:
+            raise ProviderError(
+                f"AMD Cloud request failed at {self.base_url} (model '{self.model}'): {exc}. "
+                "Verify your AMD Developer Cloud instance is running or select another provider manually — "
+                "CutForge will not silently substitute another provider."
+            ) from None
+
+        choices = data.get("choices") or []
+        raw_text = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg.get("content"), str):
+                raw_text = msg["content"].strip()
+        u_raw = data.get("usage") or {}
+        in_tok = int(u_raw.get("prompt_tokens") or 0)
+        out_tok = int(u_raw.get("completion_tokens") or 0)
+        usage = {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": int(u_raw.get("total_tokens") or (in_tok + out_tok)),
+        }
+        parsed, parse_err = _extract_json_object(raw_text)
+        return ProviderResult(
+            raw_text=redact_secrets(raw_text, secrets),
+            parsed=parsed,
+            parse_error=redact_secrets(parse_err, secrets) if parse_err else None,
+            provider=self.name,
+            model=self.model,
+            usage=usage,
+        )
+
+
+class GoogleCloudProvider(BaseProvider):
+    """Google Cloud Vertex AI provider (`--provider google-cloud`), separate from Gemini AI Studio."""
+
+    name = "google-cloud"
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        project_id: str | None = None,
+        location: str | None = None,
+        base_url: str | None = None,
+    ) -> None:
+        resolved = resolve_provider_key("google-cloud")
+        self.project_id = (project_id or resolved.project_id or "").strip()
+        self.location = (location or resolved.location or "").strip()
+        self.model = (model or resolved.model or "").strip()
+        self.base_url_override = (base_url or resolved.base_url or "").rstrip("/")
+
+    def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
+        resolved = resolve_provider_key("google-cloud")
+        eff_project = (self.project_id or resolved.project_id or "").strip()
+        eff_location = (self.location or resolved.location or "").strip()
+        eff_model = (self.model or resolved.model or "").strip()
+        eff_key = (resolved.api_key or "").strip()
+        missing: list[str] = []
+        if not eff_project:
+            missing.append("Project ID")
+        if not eff_location:
+            missing.append("Location")
+        if not eff_model:
+            missing.append("Model")
+        if not eff_key:
+            missing.append("API Key")
+        if missing:
+            raise ProviderAuthError(
+                f"Google Cloud (Vertex AI) is not configured (missing: {', '.join(missing)}). "
+                "Fill in Project ID, Location, Model, and API Key in Settings -> API Keys "
+                "or via `cutforge config set-cloud google-cloud --project <id> --location <loc> --model <model> --key-stdin`. "
+                "Alternatives you can pick instead: ollama, lmstudio, amd-cloud, gemini, claude, openai, muse. "
+                "Generation refused — CutForge never silently substitutes another provider."
+            )
+        if resolved.source == "from Settings" and resolved.last_test_ok is False:
+            raise ProviderAuthError(
+                f"Google Cloud (Vertex AI) connection test currently fails ({resolved.last_test_message or 'invalid config'}). "
+                "Update and test your Google Cloud settings in Settings -> API Keys, "
+                "or pick another provider (ollama, lmstudio, amd-cloud, gemini, claude, openai, muse)."
+            )
+        self.project_id = eff_project
+        self.location = eff_location
+        self.model = eff_model
+        if not self.base_url_override and resolved.base_url:
+            self.base_url_override = resolved.base_url.rstrip("/")
+        if resolved.is_bearer_token:
+            return {"Authorization": f"Bearer {eff_key}"}, (eff_key,)
+        return {"x-goog-api-key": eff_key}, (eff_key,)
+
+    def generate(
+        self,
+        request: GenerationRequest,
+        system_template: str,
+        *,
+        repair_errors: list[str] | None = None,
+        previous_raw: str | None = None,
+        user_message_override: str | None = None,
+    ) -> ProviderResult:
+        auth_headers, secrets = self._resolve_auth_headers()
+        url = build_vertex_generate_url(
+            self.project_id,
+            self.location,
+            self.model,
+            base_url_override=self.base_url_override,
+            action="generateContent",
+        )
+        user_msg = (
+            user_message_override
+            if user_message_override is not None
+            else _build_user_message(request, repair_errors=repair_errors, previous_raw=previous_raw)
+        )
+        gen_cfg: dict[str, Any] = {"responseMimeType": "application/json"}
+        if request.target_minutes > 6.0:
+            gen_cfg["maxOutputTokens"] = 32768
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_template}]},
+            "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+            "generationConfig": gen_cfg,
+        }
+        try:
+            data = _post_json_with_retry(
+                url,
+                auth_headers,
+                payload,
+                secrets_to_redact=secrets,
+                read_timeout=180.0,
+            )
+        except ProviderError as exc:
+            raise ProviderError(
+                f"Google Cloud Vertex AI request failed (project '{self.project_id}', location '{self.location}', "
+                f"model '{self.model}'): {exc}. Verify your Vertex AI settings or select another provider manually — "
+                "CutForge will not silently substitute another provider."
+            ) from None
+
+        candidates = data.get("candidates") or []
+        text_parts: list[str] = []
+        if candidates and isinstance(candidates[0], dict):
+            content = candidates[0].get("content") or {}
+            for part in content.get("parts") or []:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    text_parts.append(part["text"])
+        raw_text = "\n".join(text_parts).strip()
+
+        usage_meta = data.get("usageMetadata") or {}
+        usage = {
+            "input_tokens": int(usage_meta.get("promptTokenCount") or 0),
+            "output_tokens": int(usage_meta.get("candidatesTokenCount") or 0),
+            "total_tokens": int(usage_meta.get("totalTokenCount") or 0),
+        }
+        if usage["total_tokens"] == 0:
+            usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
 
         parsed, parse_err = _extract_json_object(raw_text)
         return ProviderResult(
@@ -1098,6 +1699,195 @@ class MockProvider(BaseProvider):
             "government_warnings": "none_found",
         }
 
+    def _build_longform_plan(self, request: GenerationRequest) -> dict[str, Any]:
+        """Deterministically size a structured multi-chapter long-form plan (15-30m baseline, 2+ hr capable) at ~140 wpm."""
+        voice = {"name": request.voice.name, "gender": request.voice.gender}
+        target_words = max(120, int(round(request.target_minutes * 140.0)))
+        if request.target_minutes <= 30.0:
+            num_chapters = max(2, min(10, int(round(request.target_minutes / 3.0)) + 1))
+        else:
+            num_chapters = max(10, min(36, int(round(request.target_minutes / 5.0))))
+
+        # Extract concise topical keywords from user prompt so generated chapters & cards reflect it
+        clean_prompt = re.sub(r"\s+", " ", request.prompt).strip()
+        short_topic = request.title.strip()
+        prompt_excerpt = clean_prompt[:120].rstrip(".,;:")
+
+        chapter_themes = [
+            ("Opening Overview & Core Thesis", "Set context and clarify what the viewer will walk away with."),
+            ("Foundations & Key Architecture", "Break down the essential building blocks in plain terms."),
+            ("Step-by-Step Workflow in Practice", "Walk through concrete operational execution from start to finish."),
+            ("Real-World Scenarios & Edge Cases", "Examine practical trade-offs, failure modes, and safeguards."),
+            ("Performance, Reliability & Verification", "Measure outcomes objectively and confirm repeatable quality."),
+            ("Automation & Scaling Patterns", "Turn manual procedures into deterministic, repeatable pipelines."),
+            ("Common Pitfalls & How to Avoid Them", "Identify subtle traps early and enforce guardrails."),
+            ("Advanced Tuning & Optimization", "Refine pacing, framing, and output quality for production."),
+            ("Field Checklist & Operational Readiness", "Verify every prerequisite before shipping to production."),
+            ("Summary, Takeaways & Next Steps", "Recap the key decisions and outline immediate next actions."),
+        ]
+
+        chosen_chapters: list[tuple[str, str, str]] = []
+        for idx in range(num_chapters):
+            if idx == 0:
+                title_c, focus_c = chapter_themes[0]
+            elif idx == num_chapters - 1:
+                title_c, focus_c = chapter_themes[-1]
+            else:
+                base_t, focus_c = chapter_themes[1 + ((idx - 1) % (len(chapter_themes) - 2))]
+                cycle = (idx - 1) // (len(chapter_themes) - 2)
+                title_c = f"{base_t} (Part {cycle + 1})" if cycle > 0 else base_t
+            chosen_chapters.append((f"ch_{idx + 1:02d}", title_c, focus_c))
+
+        # Target ~42-55 words per segment (15 min -> ~50 segs, 30 min -> ~100 segs, 120 min -> ~305 segs)
+        target_wps = 42.0 if request.target_minutes <= 35.0 else 55.0
+        total_segments = max(num_chapters * 2, int(round(target_words / target_wps)))
+        base_per_ch, rem = divmod(total_segments, num_chapters)
+        words_per_seg = max(22, int(round(target_words / float(total_segments))))
+
+        webcam_clips = list(request.webcam_clips)
+        treatment_cycle = (
+            "tight_center push_in",
+            "tight_left pull_out",
+            "tight_right push_in",
+            "full pull_out speed=0.92",
+            "tight_center push_in mirror",
+            "tight_left speed=1.08",
+            "tight_right pull_out mirror",
+            "full push_in",
+        )
+
+        # Sentence pool used to hit the exact target word budget cleanly and deterministically
+        filler_sentences = [
+            f"In {short_topic}, every stage builds directly on verified inputs so nothing drifts under deadline.",
+            f"Focus on {prompt_excerpt} with clear milestones and measurable checkpoints at each transition.",
+            "Breaking complex topics into crisp visual beats keeps viewers engaged without stalling on a static frame.",
+            "Consistent framing, readable callouts, and steady narration pacing make long-form episodes effortless to follow.",
+            "Verify every claim, asset, and transition before moving forward so final assembly remains completely deterministic.",
+            "Keep each chapter focused on one clear decision, one concrete workflow, and one practical takeaway.",
+        ]
+
+        def _make_narration(lead: str, goal_words: int, seed_idx: int) -> str:
+            parts = [lead.strip()]
+            w_count = len(parts[0].split())
+            k = 0
+            while w_count < goal_words:
+                sent = filler_sentences[(seed_idx + k) % len(filler_sentences)]
+                parts.append(sent)
+                w_count += len(sent.split())
+                k += 1
+            words_list = " ".join(parts).split()
+            if len(words_list) > goal_words + 6:
+                words_list = words_list[:goal_words]
+                if not words_list[-1].endswith((".", "!", "?")):
+                    words_list[-1] = words_list[-1].rstrip(",;:") + "."
+            return " ".join(words_list)
+
+        chapters_out: list[dict[str, Any]] = []
+        segments_out: list[dict[str, Any]] = []
+        seg_global = 0
+        webcam_uses = 0
+
+        for ch_idx, (ch_id, ch_title, ch_focus) in enumerate(chosen_chapters):
+            n_segs = base_per_ch + (1 if ch_idx < rem else 0)
+            ch_sids: list[str] = []
+
+            for local_idx in range(n_segs):
+                seg_global += 1
+                sid = f"ch{ch_idx + 1:02d}_s{local_idx + 1:02d}"
+                ch_sids.append(sid)
+
+                is_very_first = (ch_idx == 0 and local_idx == 0)
+                is_very_last = (ch_idx == num_chapters - 1 and local_idx == n_segs - 1)
+                use_webcam = bool(webcam_clips) and (
+                    (ch_idx == 0 and local_idx == 1)
+                    or (ch_idx > 0 and local_idx == 0)
+                    or is_very_last
+                    or (local_idx % 3 == 2)
+                )
+
+                if is_very_first:
+                    v_kind = "title_card"
+                    v_source = None
+                    v_prompt = f"Clean editorial studio title card for {short_topic}."
+                    t_hint = "push_in"
+                    purpose = "title"
+                    card_lines = [short_topic.upper(), f"Chapter 1 — {ch_title}"]
+                    lead = f"Welcome to {short_topic}. {ch_focus}"
+                elif use_webcam:
+                    v_kind = "webcam_clip"
+                    v_source = webcam_clips[webcam_uses % len(webcam_clips)]
+                    v_prompt = f"Workstation webcam presenter beat {webcam_uses + 1} discussing {ch_title}."
+                    t_hint = treatment_cycle[webcam_uses % len(treatment_cycle)]
+                    webcam_uses += 1
+                    purpose = "summary" if is_very_last else "presenter"
+                    card_lines = [ch_title.upper(), f"Presenter Note — Part {ch_idx + 1}"]
+                    lead = (
+                        f"Wrapping up {short_topic}, here are the essential takeaways from {ch_title}."
+                        if is_very_last
+                        else f"Now let us look directly at {ch_title}: {ch_focus}"
+                    )
+                elif local_idx % 2 == 1:
+                    v_kind = "slide_card"
+                    v_source = None
+                    v_prompt = f"High-contrast modern studio visual illustrating {ch_title} for {short_topic}."
+                    t_hint = "push_in" if (seg_global % 2 == 0) else "pull_out"
+                    purpose = "slide"
+                    card_lines = [
+                        ch_title,
+                        f"Key focus: {ch_focus}",
+                        f"Topic scope: {short_topic}",
+                        f"Section {ch_idx + 1}.{local_idx + 1} verified workflow checkpoint",
+                    ]
+                    lead = f"In section {ch_idx + 1} point {local_idx + 1}, we examine {ch_title}. {ch_focus}"
+                else:
+                    v_kind = "callout_card"
+                    v_source = None
+                    v_prompt = f"Editorial visual plate highlighting core insight {ch_idx + 1}.{local_idx + 1} for {ch_title}."
+                    t_hint = "pull_out" if (seg_global % 2 == 0) else "push_in"
+                    purpose = "summary" if is_very_last else "callout"
+                    card_lines = [
+                        f"TAKEAWAY {ch_idx + 1}.{local_idx + 1} — {ch_title.upper()}",
+                        f"Checkpoint {seg_global}: {ch_focus}",
+                    ]
+                    lead = f"The critical principle in {ch_title} part {local_idx + 1} is disciplined execution. {ch_focus}"
+
+                narration = _make_narration(lead, words_per_seg, seg_global)
+                segments_out.append(
+                    {
+                        "id": sid,
+                        "chapter": ch_id,
+                        "narration_text": narration,
+                        "visual": {
+                            "kind": v_kind,
+                            "source": v_source,
+                            "prompt": v_prompt,
+                            "source_name": None,
+                            "source_url": None,
+                            "treatment_hint": t_hint,
+                        },
+                        "cards": [{"lines": card_lines, "purpose": purpose}],
+                        "on_screen_text": ch_title,
+                        "severity": None,
+                        "globe_marker": None,
+                    }
+                )
+
+            chapters_out.append({"id": ch_id, "title": ch_title, "segment_ids": ch_sids})
+
+        return {
+            "title": request.title,
+            "template": "longform",
+            "voice": voice,
+            "chapters": chapters_out,
+            "segments": segments_out,
+            "asset_requests": [],
+            "youtube": {
+                "description_draft": f"{request.title} — {prompt_excerpt}.",
+                "tags": ["cutforge", "longform", "studio"],
+            },
+            "government_warnings": "none_found",
+        }
+
     def generate(
         self,
         request: GenerationRequest,
@@ -1105,6 +1895,7 @@ class MockProvider(BaseProvider):
         *,
         repair_errors: list[str] | None = None,
         previous_raw: str | None = None,
+        user_message_override: str | None = None,
     ) -> ProviderResult:
         if request.template == "training":
             plan = self._build_training_plan(request)
@@ -1112,6 +1903,8 @@ class MockProvider(BaseProvider):
             plan = self._build_btm_plan(request)
         elif request.template == "short":
             plan = self._build_short_plan(request)
+        elif request.template == "longform":
+            plan = self._build_longform_plan(request)
         else:
             plan = self._build_reel_plan(request)
 
@@ -1131,15 +1924,44 @@ class MockProvider(BaseProvider):
         )
 
 
-def get_provider(name: str | None = None) -> BaseProvider:
+def get_provider(name: str | None = None, *, model: str | None = None) -> BaseProvider:
     chosen = (name or DEFAULT_PROVIDER).strip().lower()
+    if chosen == "chatgpt":
+        chosen = "openai"
+    elif chosen == "lm-studio":
+        chosen = "lmstudio"
+    elif chosen in ("amd", "amd_cloud"):
+        chosen = "amd-cloud"
+    elif chosen in ("gcp", "vertex", "google_cloud"):
+        chosen = "google-cloud"
     if chosen not in VALID_PROVIDERS:
         raise ProviderError(f"Unknown provider {chosen!r}; expected one of: {', '.join(VALID_PROVIDERS)}.")
+    if chosen == "ollama":
+        return OllamaProvider(model=model)
+    if chosen == "lmstudio":
+        return LMStudioProvider(model=model)
+    if chosen == "amd-cloud":
+        return AMDCloudProvider(model=model)
+    if chosen == "google-cloud":
+        return GoogleCloudProvider(model=model)
     if chosen == "gemini":
-        return GeminiProvider()
+        return GeminiProvider(model=model)
     if chosen == "claude":
-        return ClaudeProvider()
+        return ClaudeProvider(model=model)
+    if chosen == "openai":
+        return OpenAIProvider(model=model)
+    if chosen == "muse":
+        return MuseProvider(model=model)
     return MockProvider()
+
+
+def assert_provider_ready(provider: BaseProvider | str) -> None:
+    """Refuse generation before creating any draft if a real provider lacks valid credentials."""
+    impl = provider if isinstance(provider, BaseProvider) else get_provider(provider)
+    if impl.name == "mock":
+        return
+    if hasattr(impl, "_resolve_auth_headers"):
+        impl._resolve_auth_headers()  # type: ignore[attr-defined]
 
 
 def generate(
@@ -1149,9 +1971,18 @@ def generate(
     provider: BaseProvider | str | None = None,
     repair_errors: list[str] | None = None,
     previous_raw: str | None = None,
+    user_message_override: str | None = None,
 ) -> ProviderResult:
     """Unified provider entry point: `generate(request, system_template) -> ProviderResult`."""
     impl = provider if isinstance(provider, BaseProvider) else get_provider(provider or request.provider)
+    if user_message_override is not None:
+        return impl.generate(
+            request,
+            system_template,
+            repair_errors=repair_errors,
+            previous_raw=previous_raw,
+            user_message_override=user_message_override,
+        )
     return impl.generate(
         request,
         system_template,

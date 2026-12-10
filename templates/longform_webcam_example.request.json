@@ -1,0 +1,23 @@
+{
+  "template": "longform",
+  "title": "Workstation Briefing — 15 Minute Webcam + Prompt Feature",
+  "prompt": "Create a 15-minute structured briefing explaining practical workstation security, deterministic backup habits, automated verification gates, and incident recovery checklists for small teams.",
+  "provider": "gemini",
+  "audience": "Technical operators and founders",
+  "target_minutes": 15.0,
+  "visual_gen": "local",
+  "webcam_clips": [
+    "clips/take-001.mp4"
+  ],
+  "voice": {
+    "name": "default",
+    "speed": 100
+  },
+  "canvas": {
+    "width": 1280,
+    "height": 720
+  },
+  "output": {
+    "size_cap_mb": 98.0
+  }
+}

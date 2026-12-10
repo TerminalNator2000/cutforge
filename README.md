@@ -1,20 +1,18 @@
-# CutForge Video Studio (v2.4.0)
+# CutForge Video Studio (v2.13.1)
 
-A local, CLI-first, deterministic **generative + capture + composite + assembly** video studio with a SQLite-backed **Voice & Avatar Bank / Character Registry** and a local browser **Capture Studio UI**.
+A local, CLI-first, deterministic **prompt-to-movie + hybrid local/cloud generative AI + capture + composite + measured-geometry speaking shots + long-form studio + assembly** video studio with a SQLite-backed **Voice & Avatar Bank / Character Registry** (asset integrity verification + designated-model locks) and a local browser **CutForge Studio UI** (Capture, Prompt Studio, Preview & Export, Bank, and Settings, with opt-in Tailscale tailnet access).
 
-CutForge extends the deterministic v1/v1.1 assembly engine with a guarded script-generation pipeline (v2.0), a validated SQLite Character Registry (`bank/bank.db`, v2.1/v2.2), a native CLI webcam/microphone **Capture** engine (v2.3.0), a local browser **Capture Screen** with a live viewfinder and Record button (v2.3.1), and 3-layer **Composite** scenes that place a keyed presenter inside a scene behind an optional alpha foreground plate (v2.4.0).
+CutForge extends the deterministic v1/v1.1 assembly engine with a guarded script-generation pipeline (v2.0), a validated SQLite Character Registry (`bank/bank.db`, v2.1/v2.2), a native CLI webcam/microphone **Capture** engine (v2.3.0), a local browser **Capture Screen** with a live viewfinder and Record button (v2.3.1), 3-layer **Composite** scenes (v2.4.0), **Long-Form Prompt-to-Video & Webcam Studio** supporting 15-minute webcam-incorporated videos and multi-hour prompt-driven videos (30-minute baseline, scaling cleanly to 2+ hours, v2.5.0), an in-app **Preview Player + Export Dropdown** with direct downloads and guarded YouTube Data API v3 upload (v2.5.0), a single-source protected **14-pair Voice & Avatar Bank** with an **Add Avatar/Character** UI flow and built-in webcam capture (v2.6.0), offline **Speaking Shots** with plate-driven mouth animation and a calibrated hard-fail speaking verification check (v2.7.0), **Prompt-to-Movie** turning a single premise into a finished verified film (v2.8.0), **Project Delete/Trash/Restore, Settings → API Keys, No-Silent-Fallback Provider Enforcement, Bank-from-Clip, and Portable Bank Backups** (v2.9.0 / v2.9.1), opt-in token-gated **Tailscale Access for the Studio** (v2.10.0), **Hybrid Local-First Generative AI** supporting zero-API-key **Ollama**, **LM Studio**, and **ComfyUI** (v2.11.0), first-class **AMD Cloud & Google Cloud (Vertex AI)** providers (v2.12.0), and **Plate Screening, Bank Integrity Verification, Measured-Geometry Speaking Shots, and Designated-Model Lock** (v2.13.0 / v2.13.1).
 
 ```
-cutforge ui --project project.json                # open local Capture UI (http://127.0.0.1:8765/)
-cutforge capture --list-devices                   # enumerate local cameras & microphones
-cutforge capture --project project.json           # record clips/take-001.mp4 (+ provenance sidecar)
-cutforge bank import bank/bank.example.json       # seed SQLite registry (bank/bank.db)
-cutforge bank check                               # daily asset probe, TTS chain & frame check
-cutforge generate request.json [--provider gemini|claude|mock]
-  -> <request>.draft/ (request.json, script-plan.json, script.md, asset-plan.md, generation-report.json, status.json)
-cutforge approve <draft>                          # required human gate (no bypass)
-cutforge compile <draft>                          # -> compiled/project.json (+ chapters.txt for training)
-cutforge build project.json                       # deterministic v1/v1.1 pipeline, unchanged
+cutforge movie plan "make a movie about AI-driven cyborgs taking over the world" --tier trailer
+  -> drafts/movie_<slug>/ (movie-plan.json, movie-plan.md, request.json, status.json)
+cutforge movie cast <draft> <char_id> --pair <bank-pair-id>   # cast or --voice-only
+cutforge approve <draft>                                      # mandatory human gate (no bypass)
+cutforge movie compile <draft>                                # -> compiled/project.json
+cutforge build <draft>/compiled/project.json                  # master + web + SRT + movie report
+cutforge check <draft>/compiled/project.json                  # speaking + cycle-offset SSIM + fallback honesty
+cutforge ui --project project.json                            # open local Studio UI (http://127.0.0.1:8765/)
 ```
 
 ## Safety Guarantees
@@ -86,17 +84,34 @@ python3 -m cutforge compile templates/behind_the_mask_example.request.draft
 
 Generated-card visuals (`title_card`, `headline_card`) are rendered automatically into `compiled/generated_assets/` using CutForge's PIL card renderer. Missing file visuals are never invented — they are flagged `"asset_missing": true` in `compile-report.json` and surfaced by `cutforge check`.
 
-## Voice & Avatar Bank & Character Registry (v2.1 / v2.2)
+## Voice & Avatar Bank & Character Registry (v2.1 / v2.2 / v2.6)
 
-### System of Record: `bank/bank.db`
+### System of Record: `bank/bank.db` & Single-Source Seed Protection
 
-- **SQLite (`bank/bank.db`, Python stdlib `sqlite3`) is the system of record.** The database is created automatically on first use of any `cutforge bank` command (override path via `--db` or `CUTFORGE_BANK_DB`).
-- **JSON is import/export only.** `generate` and `compile` resolve `presenter_id` **exclusively** from `bank/bank.db` and never read `bank/bank.json`. If the database is missing when a request names `presenter_id`, CutForge fails loudly and instructs you to run the seed import.
-- **Seed import (9 worked pairs):**
+- **SQLite (`bank/bank.db`, Python stdlib `sqlite3`) is the system of record.** The database is created automatically on first use of any `cutforge bank` command or Studio UI startup (override path via `--db` or `CUTFORGE_BANK_DB`).
+- **Single canonical seed (`bank/bank.example.json` — currently 14 pairs):** There is exactly ONE canonical seed file holding all 14 banked pairs (the original 9 + `presenter-cyborg-mark`, `presenter-efficiency-female`, `presenter-judge-female`, `presenter-failed-report-female`, and `presenter-russian-male`). Windows packaging stages a byte-identical copy directly from `bank/bank.example.json` via `packaging/windows/stage_seed.py`.
+- **Seed initializes — never overwrites:** Seeding populates an empty registry, and upgrades may insert only newly introduced seed IDs absent from the database. Starting, upgrading, or reinstalling CutForge against a populated registry changes **zero** existing pairs (no user additions removed, no edits reverted).
+- **JSON is import/export only.** `generate` and `compile` resolve `presenter_id` **exclusively** from `bank/bank.db` and never read `bank/bank.json`.
+- **Manual seed import (all 14 canonical pairs):**
   ```bash
   python3 -m cutforge bank import bank/bank.example.json
   ```
-  Uncast `TO CONFIRM` voices import with `voice_id = NULL` (never invented or guessed) and cannot be selected until casting is completed with `bank set-voice`. The two `behind-the-mask` pairs import with `canon = 1`; all other pairs import with `canon = 0`.
+  Uncast `TO CONFIRM` voices import with `voice_id = NULL` (never invented or guessed) and cannot be selected until casting is completed with `bank set-voice` or in the Bank UI. The two `behind-the-mask` pairs import with `canon = 1`; all other pairs import with `canon = 0`.
+
+### Add Avatar/Character in the Studio UI (`Bank` Tab — v2.6)
+
+Open `cutforge ui` and switch to the **Bank** tab (no project needs to be open) to inspect every banked pair, run `bank check`, edit existing pairs, or click **+ Add Avatar/Character**:
+
+- **Identity & Notes:** Enter a unique **Name**, gender, lanes (with explicit canon gate for `behind-the-mask`), optional accent, and free-text **Role / Lane Notes** (signature traits such as accent rules that must never drift).
+- **Voice (locked-pair rule — never guessed):**
+  - Pick from the app's **known voice catalog**, OR
+  - Leave as **TO CONFIRM** (saved `INCOMPLETE`), OR
+  - Enter a voice ID manually — always stored flagged **`UNVERIFIED`** and **`INCOMPLETE`** until verified by **Test Voice** (TTS synthesis check) or an explicit **Confirm Voice** action in the UI.
+- **Avatar — three sources:**
+  1. **Record from webcam** — uses the exact same Capture engine (`cutforge/capture.py`) and local viewfinder/mic meter scoped to the character, with countdown, graceful finalize, non-destructive **Retake** (previous take marked `superseded`, file preserved), and a scrubbable player to **Use Current Frame as Avatar** or **Use Take Video as Avatar**. Footage stays 100% local inside `bank/assets/<character_id>/` so the pair is portable across all projects.
+  2. **Upload an image** from disk (PNG/JPG/WebP saved into `bank/assets/<character_id>/front.png`).
+  3. **Leave as TO CAST** — saves honestly as `INCOMPLETE (missing: avatar TO CAST)` and cannot be selected for production until completed.
+- **Computed Completeness & Safe Delete:** A pair displays **`COMPLETE`** only when both a confirmed voice and a verified avatar (or `avatar_kind: none`) are present; otherwise it displays **`INCOMPLETE`** naming each missing piece in both the Bank UI and `cutforge bank check`. Deleting a pair requires explicit confirmation and is **refused** (with the referencing project named) if any existing project references that pair.
 
 ### Character Registration & Lifecycle Commands
 
@@ -276,6 +291,133 @@ Inspect the extracted PNGs in `examples/Command Post Composite Demo.frames/` to 
 - No motion tracking, 3D camera moves, live keying during webcam capture, or multi-presenter composites.
 - Unreadable presenter files, missing alpha on foreground plates, malformed key colors, or off-frame placements fail loudly and never fall back to an un-keyed take.
 
+## Speaking Shots — Lip-Synced Character Segments & Hard-Fail Check (v2.7)
+
+> **Rule:** *If a character presents on camera, the segment is a speaking segment; if his mouth doesn't move, the build does not pass.*
+
+### 1. Speaking Segment Schema & Modes
+
+Mark any standard image/video or composite segment with `"speaking": true` and a banked `"presenter_id"` (or inherit top-level `"presenter_id"`):
+
+```json
+{
+  "id": "cohost_briefing",
+  "speaking": true,
+  "presenter_id": "presenter-cyborg-mark",
+  "narration_audio": "audio/line.wav",
+  "caption_text": "Welcome back to today's briefing.",
+  "visual": { "source": "clips/cyborg_plate.png", "mode": "still" },
+  "theme": "blue"
+}
+```
+
+- **Plate-driven mode (`speaking_mode: "auto"` on still plates or `"plate"`):** Runs 100% offline using Python stdlib + Pillow + `ffmpeg` (zero model downloads or external services). Extracts the narration's audio RMS energy envelope and animates only the stored jaw/mouth region — mouth opens with speech energy, closes cleanly at pauses, subtle and composed with no performative head motion. The rendered clip feeds directly into CutForge's single existing treatment, composite, caption, and card pipeline.
+- **Passthrough mode (`speaking_mode: "auto"` on video clips or `"passthrough"`):** Accepts a real recorded speaking video clip as-is; `cutforge check` still verifies that the mouth moves across speech.
+
+### 2. Mouth Box & Missing-Box Refusal
+
+Each speaking character pair stores a relative **mouth box** `(x, y, w, h)` in `[0.0, 1.0]` inside the SQLite bank (round-tripped in `bank export` / `bank import` and editable in the Studio UI **Bank → Add/Edit Avatar/Character** modal):
+
+```bash
+# Set a character's relative mouth box (x, y, width, height in [0.0, 1.0])
+python3 -m cutforge bank set-mouth-box presenter-cyborg-mark 0.38,0.62,0.24,0.12
+```
+
+If a speaking segment references a banked pair with **no `mouth_box`** (and `mask_frozen` is false), both `cutforge check` and `cutforge build` **refuse with a hard error naming the segment and pair** — CutForge never silently renders a frozen mouth.
+
+### 3. The Mask Exception (`mask_frozen: true`)
+
+Printed-mask hosts whose mouths are frozen by design (such as `btm-masked-host` and `promo-di-host` in `bank/bank.example.json`) carry `"mask_frozen": true` on their bank record. Segments using a mask-frozen pair render as standard narration-over-plate and are automatically exempt from the speaking-shot mouth-motion check.
+
+### 4. Calibrated Hard-Fail Check (`cutforge check`)
+
+For every non-exempt speaking segment, `cutforge check` uses the narration's audio energy envelope to sample mouth-region crops across speech-active moments and pauses, normalizes each crop to `64×48` grayscale, and measures peak pairwise **Mean Absolute Difference (MAD, 0–255 scale)** on the mouth crop (`mouth_mad`) plus excess motion above a same-size rigid non-mouth face anchor (`excess_mad = mouth_mad - anchor_mad`).
+
+- **Pass thresholds (calibrated against plate-driven vs frozen-plate fixtures):** `mouth_mad >= 3.5` **and** `excess_mad >= 2.0`.
+- **Hard fail (exit non-zero, never a warning):** If the mouth region is static across speech (such as a frozen still plate or a static video clip mislabeled as speaking), `cutforge check` **fails** with an error naming both the segment and the banked character pair.
+
+## Long-Form Prompt-to-Video & Webcam Studio (v2.5)
+
+Create complete **15-minute videos incorporating your workstation webcam recording** or **long-form prompt-driven videos of any length** (30-minute baseline, scaling cleanly to **2 hours / 120 minutes** and beyond), using either the **CutForge Studio web UI** or the **CLI**.
+
+### 1. Capabilities & Guardrails
+
+- **`longform` template (no hard time cap):** 15–30 minutes is the baseline; multi-hour targets (e.g., `60` or `120` minutes) scale chapter count, segment count, and default `size_cap_mb` automatically. Long-form real LLM requests (`> 6` min) automatically run **2-stage chaptered generation** (outline pass → per-chapter segment passes) so 15-minute, 30-minute, and 2-hour scripts never truncate against single-response token ceilings.
+- **Workstation webcam as presenter clips under AI/TTS narration:** Pass any recorded webcam take (`--webcam clips/take-001.mp4` or select a kept take in the Studio UI). CutForge weaves recurring `webcam_clip` beats across chapters using probed clip bounds, advancing start offsets, and diversified anti-loop treatments while AI/TTS narration drives the full audio track cleanly.
+- **Dual visual engine (`--visual-gen local|gemini`):**
+  - `local` *(default, 100% offline)*: Renders full-frame studio `title_card`, structured bullet `slide_card`, and focal `callout_card` visuals with varied Ken Burns motion (zero missing assets, zero loop-guard warnings).
+  - `gemini` *(opt-in when `GEMINI_API_KEY` is set)*: Generates canvas-fitted PNG visual plates via Gemini Interactions API (`gemini-nano-banana-2.1`, `POST /v1beta/interactions`), SHA-256 cached in `compiled/generated_assets/` with strict secret redaction.
+- **Built-in offline Windows SAPI TTS (`cutforge tts-speak`):** Zero-install local voice synthesis on Windows (`System.Speech`) usable directly via `--tts-cmd` or automatically inside the Studio web UI when `CUTFORGE_TTS_CMD` is not set.
+- **Human approval gate preserved:** Every prompt-generated draft still requires explicit approval (`cutforge approve` or clicking **2. Approve Draft** in the UI) before compiling and building.
+
+### 2. CLI Examples
+
+```bash
+# A) Record from workstation webcam, then generate a 15-minute video incorporating the webcam clip
+python3 -m cutforge capture --project studio.json
+python3 -m cutforge generate --prompt "Explain practical workstation security and backup drills." \
+  --title "Workstation Security Briefing" --minutes 15 --webcam clips/take-001.mp4 \
+  --visual-gen local --provider gemini
+python3 -m cutforge approve "Workstation Security Briefing.request.draft"
+python3 -m cutforge compile "Workstation Security Briefing.request.draft" \
+  --tts-cmd "python -m cutforge tts-speak --voice {voice} --speed {speed} --output {out}"
+python3 -m cutforge build "Workstation Security Briefing.request.draft/compiled/project.json"
+
+# B) Generate a 30-minute baseline or 2-hour (120-minute) video purely from a prompt (optional: --visual-gen gemini)
+python3 -m cutforge generate --prompt "Deep dive on deterministic video pipelines and reliability." \
+  --title "Reliability Deep Dive" --minutes 120 --visual-gen local --provider gemini
+```
+
+A worked 15-minute request template ships at `templates/longform_webcam_example.request.json`.
+
+### 3. Studio Web UI (`cutforge ui`)
+
+Open `python3 -m cutforge ui` and switch to the **Prompt Studio** tab (or click **Use in Prompt Studio** on any kept take in the Capture tab):
+1. Enter your **Title**, **Prompt**, **Target Length** (presets for `15 min`, `30 min`, `60 min`, `120 min`, or any custom length in minutes), optional **Webcam Recording**, **Provider**, **Visuals (`local` / `gemini`)**, and **Narration Voice**.
+2. Click **1. Generate Draft** to inspect the full chaptered script and estimated runtime.
+3. Click **2. Approve Draft**, then **3. Compile & Build Video** to render the final `.master.mp4`, `.srt`, `chapters.txt`, and build report.
+
+## Preview & Export (v2.5)
+
+Watch completed builds or individual rendered segments directly inside CutForge Studio, download exact output files, or upload directly to YouTube via the YouTube Data API v3 — **preview never re-encodes, export never re-encodes.**
+
+### 1. In-App Preview Player
+
+- Open the **Preview & Export** tab in `cutforge ui`. Every completed build output (`.web.mp4` and `.master.mp4`) and every rendered segment clip in `<project>.cache/segments/` has a **Preview** button backed by one reused native browser `<video controls>` element.
+- **HTTP Range streaming:** `/api/preview/file` serves MP4 files with full RFC 9110 byte-range responses (`200`, `206 Partial Content` with exact `Content-Range`, and `416`), enabling instant play/pause, scrub/seek, elapsed/total time, volume, and fullscreen with standard browser controls.
+- **Project-confined & read-only:** The backend serves only files inside the open project folder (any path traversal outside the project is refused with HTTP `403`). Missing files display a plain "file not found" state rather than a hung spinner. Preview never modifies, renames, or re-encodes files, and prior outputs remain playable even while another build is running.
+
+### 2. Export ▾ Dropdown
+
+One **Export ▾** control sits in the Preview & Export bar. It stays disabled with an explanatory tooltip until at least one build output exists, then offers:
+
+1. **Download — Web encode** *(default download)* — downloads `<title>.web.mp4` as-is with `Content-Disposition: attachment` (no zipping, no re-encode).
+2. **Download — Master** — downloads `<title>.master.mp4` as-is with `Content-Disposition: attachment` (no zipping, no re-encode).
+3. **Upload to YouTube…** — opens the guarded YouTube upload flow.
+
+### 3. Connecting & Uploading to YouTube
+
+CutForge never ships or hardcodes Google OAuth client secrets. You connect your own Google Cloud OAuth 2.0 client once per machine:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create or select a project and enable **YouTube Data API v3**.
+2. Configure the OAuth consent screen and create an **OAuth 2.0 Client ID** (*Web application*) with Authorized Redirect URI:
+   ```
+   http://127.0.0.1:8765/api/youtube/oauth/callback
+   ```
+   *(If you run `cutforge ui --port <PORT>`, add that matching port's callback URL as well.)*
+3. In CutForge Studio → **Preview & Export** → **Export ▾** → **Upload to YouTube…**, enter your **Client ID** and **Client Secret**, save them, and click **Connect YouTube**.
+4. Authorize your channel in the browser window. Once connected, CutForge displays the connected channel name and a **Disconnect** control. Until a channel is connected, zero YouTube upload API requests are sent.
+
+#### Upload Defaults & Guardrails
+
+- **Web encode first:** Uploads `<title>.web.mp4` by default. If only `<title>.master.mp4` exists, CutForge falls back to the master with an explicit notice in the dialog.
+- **Pre-upload metadata:** Prefills `title`, `description`, and `tags` from the project/episode metadata, lets you pick an optional playlist from your channel, and checks **Upload English captions (.srt)** by default whenever a matching `.srt` file exists.
+- **Visibility always defaults to Unlisted:** Every new upload resets visibility to **Unlisted** (you can explicitly choose `Private`, `Unlisted`, or `Public` per upload; `Public` is never remembered across uploads).
+- **Mandatory confirmation gate:** Before any bytes leave your workstation, CutForge shows a confirmation screen listing the exact file, file size, channel, title, and visibility. The backend enforces a single-use `confirmation_token` and rejects unconfirmed upload calls.
+- **Resumable upload, cancel, and plain errors:** Uses YouTube Data API v3 resumable uploads with live byte progress and a **Cancel** button that aborts the remote upload session. Quota limits, expired/revoked auth (with a **Reconnect** prompt), network drops, and cancellations surface plain-language error states and never report success or a watch URL.
+
+> **Token-Locality Rule:** Your Google OAuth client credentials and access/refresh tokens are stored **only** in your local OS application-data folder (`%LOCALAPPDATA%\CutForge\credentials\` on Windows, `~/Library/Application Support/CutForge/credentials/` on macOS, `~/.local/share/cutforge/credentials/` on Linux; overridable via `CUTFORGE_APP_DATA_DIR` for tests). They are **never** written to project folders, the repository, build reports, or upload logs, and are structurally excluded from exported project archives.
+
 ## Assembly CLI Commands (v1 / v1.1, unchanged)
 
 ```bash
@@ -319,18 +461,242 @@ python3 examples/make_fixtures.py
    python3 -m cutforge frames examples/command_post.json
    ```
 
+## Prompt-to-Movie (v2.8.0)
+
+Turn a single natural-language premise into a finished, verified film — story, cast, moving visuals, banked voices with moving mouths, scene music beds mixed to `−16 LUFS`, captions, and end credits — with human approval before expensive generation starts.
+
+### Five-Stage Pipeline
+
+1. **Story (`cutforge movie plan`)** — Natural-language premise + optional parameters (`--tier`, `--tone`, `--aspect`, `--provider gemini|claude|mock`) produces a validated **Movie Plan** (`movie-plan.json` + human-readable `movie-plan.md`) containing logline, acts/scenes, per-scene shared `environment_prompt` and `music_intent`, per-shot visual prompts, dialogue/narration, character list, and a verified **`generation_estimate`** (acts, scenes, shots, motion vs still counts, speaking shots, dialogue lines per character, render stages). No hand-typed `duration` field is ever accepted.
+2. **Casting (`cutforge movie cast`)** — Matches plan characters against `bank/bank.db`. Exact active banked pairs with locked voices cast cleanly; unmatched characters remain **`UNCAST`** (never improvised, voices never guessed). Humans can assign a bank pair (`--pair <bank-pair-id>`), add a new character via the Voice & Avatar Bank (`cutforge bank add` or Studio UI), or approve as `--voice-only --pair <bank-pair-id>`. Plans with any `UNCAST` on-screen character refuse to compile.
+3. **Visuals (`cutforge movie compile`)** — Locks ONE character reference plate per on-screen character (reused across every scene for continuity), paints scene-shared environments, and generates **genuine moving per-shot video clips by default** (non-repeating camera pan/parallax motion). Falls back to still-with-drift ONLY when motion generation fails/is unavailable — and **every still fallback is explicitly recorded by scene and shot in `project.json` and the build report**.
+4. **Audio** — Dialogue uses each character's banked voice; on-camera dialogue shots compile as **v2.7.0 Speaking Shots** (`speaking: true`, animated mouths verified by `verify_speaking_motion`); per-scene music intent resolves to a low-mix stereo ambient bed (`−22 dB`) under speech; final episode mix loudnorms once to **`−16 LUFS`** (`loudnorm=I=-16:TP=-1.5:LRA=11`).
+5. **Assembly & Verification (`cutforge build` / `cutforge check`)** — Compiles to an ordinary CutForge `project.json` (title card + story shots + end credits built from the cast list + captions SRT) rendered through the restart-safe per-segment cached pipeline. `cutforge check` enforces loop-guard, v2.7.0 speaking-shot motion, caption coverage on every dialogue/narration shot, **cycle-offset SSIM** (`>= 0.88` loop territory fails hard), scene-boundary SSIM change, and **still-fallback disclosure honesty** (any undisclosed fallback or count mismatch fails hard).
+
+### Length Tiers & Approval Gate
+
+| Tier | Max Runtime | Intended Scope |
+| --- | --- | --- |
+| `trailer` | `<= 1 min` | Teaser / high-impact hook (2–4 scenes) |
+| `short` | `<= 5 min` | Complete short story (3–8 scenes) |
+| `short_film` | `<= 15 min` | Multi-act short film (5–16 scenes) |
+| `episode` | `<= 25 min` | Full episodic installment (8–24 scenes) |
+
+- **Longer works:** One-shot feature-length requests (`--tier feature`) are explicitly rejected — assemble longer works act-by-act (one approved Movie Plan per act).
+- **Unbypassable approval gate:** `movie plan` writes `status.json` with `{"state": "draft"}`. Both `cutforge movie compile` and `cutforge compile` refuse unapproved plans with zero bypass flags or environment shortcuts. Run `cutforge approve <draft>` (or `cutforge movie approve <draft>`) after inspecting `movie-plan.md` and its `generation_estimate`.
+- **Still-fallback disclosure rule:** Still fallbacks are never hidden. If a shot falls back to a still-with-drift, it is listed in `movie.still_fallbacks` and `movie_report.still_fallbacks` by `scene_id`, `shot_id`, `segment_id`, and `reason`. Suppressing or mismatching that count fails `cutforge check` with an error.
+
+### Worked Example — Cyborg Takeover Prompt
+
+```bash
+# 1. Plan (Mock LLM offline demo; omit --provider mock to use Gemini default)
+cutforge movie plan "make a movie about AI-driven cyborgs taking over the world" \
+  --tier trailer --aspect 16:9 --provider mock --out-dir drafts/cyborg_movie
+
+# 2. Inspect generated Movie Plan, casting table & generation_estimate
+#    -> drafts/cyborg_movie/movie-plan.md
+#    -> Title: IRON CONSENSUS: The Cyborg Takeover
+#    -> 1 Act, 2 Scenes (Subterranean AI Core — 03:14 UTC; Orbital Defense Deck — Dawn),
+#       4 Shots (4 motion, 0 planned stills, 2 speaking shots: Cyborg Mark + Female Defender)
+#    -> Cast: char_narrator -> btm-masked-host, char_cyborg_mark -> presenter-cyborg-mark,
+#             char_defender -> btm-female-defender (confirm voice + mouth_box in bank)
+
+# 3. Approve plan (mandatory human gate)
+cutforge approve drafts/cyborg_movie
+
+# 4. Compile -> Build -> Verify
+cutforge movie compile drafts/cyborg_movie
+cutforge build drafts/cyborg_movie/compiled/project.json
+cutforge check drafts/cyborg_movie/compiled/project.json
+```
+
+## Project Delete, Provider API Keys, Bank-from-Clip & Bank Backup (v2.9.0)
+
+### 1. Project Delete, Trash & Restore (UI + CLI Parity)
+
+Manage projects safely via the **Manage / Delete** modal in the Studio UI or via `cutforge project`:
+
+```bash
+cutforge project list                                                   # active + trashed projects
+cutforge project delete <name> --confirm --confirm-name <name>          # soft-delete -> _trash/<name>-<ts>/
+cutforge project restore <trash-id>                                     # restore intact (byte-identical)
+cutforge project purge <trash-id> --confirm --confirm-name <name>       # permanent delete (trashed only)
+```
+
+- **Two-step safeguard:** Deleting shows every target (project file, segment cache, renders, total size), warns and lists any other workspace projects referencing its assets, and requires typing the exact project name (`--confirm --confirm-name` on CLI). No single-call delete path exists.
+- **Soft delete first:** Moves the project into `<workspace>/_trash/<project>-<timestamp>/`. **Restore** brings it back byte-identical. **Permanent delete** works only on already-trashed items with its own name-match confirmation.
+- **Refusals & audit log:** Refuses deletion while a build is actively running on the project. Every trash, restore, and permanent delete is recorded with name, path, and timestamp in `<workspace>/_cutforge_ops.log` (redacted — never contains API keys).
+
+### 2. Settings → API Keys & No-Silent-Fallback Provider Rule
+
+Manage keys for **Gemini**, **Claude (Anthropic)**, **ChatGPT (OpenAI)**, and **Muse** (with optional custom **Base URL**) in the Studio UI **Settings → API Keys** tab or via CLI:
+
+```bash
+cutforge config check                                       # CONFIGURED / NOT CONFIGURED + source (never prints keys)
+cutforge config set-key gemini --key-stdin                  # save key to local Settings secrets store
+cutforge config set-key muse --key-stdin --base-url https://...
+cutforge config test-key gemini                             # one minimal real API request (plain-language pass/fail)
+cutforge config remove-key gemini                           # remove stored Settings key
+```
+
+- **Storage location & leak prevention:** Stored strictly outside project folders and outside the repo tree in the OS-local CutForge user data directory (`%LOCALAPPDATA%\CutForge\provider_keys.json` on Windows; `~/Library/Application Support/CutForge/provider_keys.json` on macOS; `~/.local/share/cutforge/provider_keys.json` on Linux, `0600` owner-only permissions; overridable via `CUTFORGE_APP_DATA_DIR`). Displayed masked to at most the last 4 characters (`••••••••1234`), and automatically redacted from all drafts, project files, build reports, logs, and exports.
+- **Precedence:** Environment variables (`GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GEMINI_ACCESS_TOKEN`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `MUSE_API_KEY` / `MUSE_BASE_URL`) override stored Settings keys. Settings and `config check` report each provider's effective source (`from environment` / `from Settings` / `not configured`).
+- **No silent fallback:** Selecting a real provider without a valid configured key (or whose Test Connection fails) refuses immediately with a named error pointing at Settings and creates **no draft**. The `mock` provider runs **only when explicitly selected**, stamps **`MOCK DRAFT`** in its header, and records `is_mock: true`. Every real generation stamps its actual provider and model in the draft header and build report.
+
+### 3. Bank from Video Clip & Bank Voice from Audio
+
+Bank a character/voice pair from one local video clip (or voice-only reference from audio) in the **Bank** tab or via CLI:
+
+```bash
+cutforge bank add-from-clip clip.mp4 --name "Field Correspondent" --gender female
+cutforge bank add-voice-from-audio sample.wav --name "Radio Host" --gender male
+```
+
+- **What it extracts (honest framing):** CutForge does **not** train or fine-tune any AI model. *Bank from clip* samples frames offline (stdlib + Pillow + ffmpeg), ranks frontal sharp face candidates for you to pick, lets you drag-confirm the **mouth box** (v2.7.0 speaking shots), trims leading/trailing silence from the speech track into a clean WAV voice reference with measured duration & loudness, and records provenance (`source: clip`, filename, SHA-256).
+- **Refusal cases:** Faceless clips refuse and create **no pair**; silent or no-audio clips bank face-only as **`INCOMPLETE`** naming voice missing; audio-only files create a voice-only **`INCOMPLETE`** pair naming avatar/face missing.
+
+### 4. Portable Bank Registry Backup (Export / Import)
+
+Protect the Voice & Avatar Bank against accidental loss or regressions via **Export Bank** / **Import Bank** in the Bank tab or via CLI:
+
+```bash
+cutforge bank backup-export --out cutforge-bank-backup.zip
+cutforge bank backup-import cutforge-bank-backup.zip
+```
+
+Export writes a self-contained ZIP containing `registry.json`, `manifest.json` (with per-asset SHA-256 hashes), and all referenced local assets. Import is strictly **adds-only** (never overwrites existing pair IDs) and reports added, skipped, and restored-asset counts.
+
+### v2.9.1 Hotfix
+- **Settings → API Keys render fix & UI smoke tests:** Extracted canonical shared UI helpers (`escapeHtml`, `fmtClock`, `fmtBytes`) into `/static/ui-utils.js` (`cutforge/ui_utils.py`, loaded before page scripts across CutForge Studio), fixed the missing `escapeHtml` (and latent `fmtClock`) reference errors, and added headless-DOM UI smoke + XSS escaping tests (Tests 91–92).
+
+## Tailscale Access (v2.10.0)
+
+Allow a trusted collaborator on your private **Tailscale** tailnet to reach your local CutForge Studio (projects, bank, generation, settings) without exposing the app to your LAN or the public internet.
+
+- **Off by default:** Out of the box, CutForge Studio binds strictly to `127.0.0.1:8765`. Localhost behavior is unchanged in every respect.
+- **Tailnet-address-only binding (never `0.0.0.0`):** When **"Allow access from my Tailscale network"** is enabled in **Settings → Tailscale Access** (or for a single session via `cutforge ui --tailscale`), Studio listens on **two exact interfaces only**: `127.0.0.1` and this host's detected Tailscale IPv4 address (`100.64.0.0/10`), on the same port (default `8765`). Binding `0.0.0.0` or any LAN address is forbidden by policy (`TailscaleConfigError`).
+- **Detection honesty:** If Tailscale access is enabled while Tailscale is stopped or no `100.64.0.0/10` address is present on the host, Studio stays localhost-only and Settings states plainly: *"Tailscale access is on, but no Tailscale address was found on this machine — is Tailscale running?"*
+- **Per-install remote-access token (tailnet alone is not the lock):**
+  - Enabling Tailscale access for the first time generates a cryptographically random token (`>= 32` characters), shown **once** on the local Settings screen with a Copy button.
+  - Only a salted PBKDF2-HMAC-SHA256 hash is stored on disk (`%LOCALAPPDATA%\CutForge\tailscale_access.json` on Windows, `0600` on POSIX) — never plaintext, never inside project folders, bank databases, build reports, logs, or exported ZIPs.
+  - Requests arriving on the tailnet listener without a valid `HttpOnly; SameSite=Lax` session cookie receive a token-entry prompt at `/` and **HTTP 401** on every API endpoint. Requests via `127.0.0.1` never require a token.
+  - **Regenerate** replaces the hashed token and immediately invalidates all active remote sessions. **Revoke** turns remote access off, clears the token hash, kills sessions, and closes the tailnet listener.
+  - **Localhost-only control:** Remote sessions get the full Studio (API keys remain masked identically to local) but are refused (**HTTP 403**) from viewing, toggling, regenerating, or revoking Tailscale remote-access settings.
+  - Every remote session start logs timestamp and source tailnet IP (`REMOTE_SESSION_START`) to `<workspace>/_cutforge_ops.log` — never any token material.
+- **Transport security note (no in-app TLS):** CutForge serves plain HTTP over the Tailscale interface because Tailscale's **WireGuard** tunnel encrypts and authenticates all traffic end-to-end between tailnet peers (the same trust boundary as tailnet SSH/file access). No public internet exposure (Tailscale Funnel, port forwarding, or relay) is supported.
+
+### How a Collaborator Connects
+
+1. On the host machine, open CutForge Studio locally at `http://127.0.0.1:8765/`, switch to **Settings**, and enable **"Allow access from my Tailscale network"** (or run `cutforge ui --tailscale`).
+2. Copy the shown URL (`http://<100.x.y.z>:8765`) and the **one-time remote-access token** and share them privately with your collaborator.
+3. On the collaborator's machine (joined to the same Tailscale network), open `http://<100.x.y.z>:8765` in a browser, paste the token into the unlock form, and click **Unlock CutForge Studio**.
+
+## Hybrid Local-First Generative AI (v2.11.0)
+
+Run CutForge's full generative pipeline — **scripts, Prompt-to-Movie plans, image plates, and AI video clips** — locally with **zero API keys and zero per-token fees**, while keeping optional Cloud API providers (Gemini, Claude, ChatGPT, Muse) available whenever you configure a key.
+
+- **Local Script & Movie Plan LLMs (zero API keys):**
+  - **Ollama** (`--provider ollama`, default `http://127.0.0.1:11434`): auto-detects installed models via `/api/tags` and calls `/api/chat` with structured JSON output (`format: "json"`). Install from https://ollama.com and pull a model (e.g. `ollama pull qwen2.5:14b` or `ollama pull qwen2.5:7b`).
+  - **LM Studio** (`--provider lmstudio`, default `http://127.0.0.1:1234`): auto-detects loaded models via `/v1/models` and calls `/v1/chat/completions`. Install from https://lmstudio.ai, load a chat model, and start the Local Server.
+- **Local AI Images & Video via ComfyUI (zero API keys):**
+  - **ComfyUI** (`--visual-gen comfyui` for scripts/long-form plates; `--motion-backend comfyui` for Prompt-to-Movie video clips; default `http://127.0.0.1:8188`).
+  - **Image Plates:** works out of the box with any checkpoint in `ComfyUI/models/checkpoints` (built-in standard txt2img API graph) OR any custom ComfyUI API-format workflow JSON using `{{PROMPT}}`, `{{NEGATIVE_PROMPT}}`, `{{WIDTH}}`, `{{HEIGHT}}`, `{{SEED}}`, `{{CHECKPOINT}}` placeholders. Results are SHA-256 cached so rebuilds are instant.
+  - **Video Clips:** supply any ComfyUI API-format video workflow JSON (Wan 2.1, LTX-Video, AnimateDiff, CogVideoX, SVD) with `{{PROMPT}}`, `{{REF_IMAGE}}`, `{{WIDTH}}`, `{{HEIGHT}}`, `{{FRAMES}}`, `{{SEED}}`. When an on-screen character is cast in Prompt-to-Movie, CutForge automatically uploads their locked bank reference plate via `POST /upload/image` for cross-scene continuity. If any shot fails video generation, it falls back honestly to a still plate disclosed in `movie_report`.
+- **Hybrid Routing Modes (`Settings → Local AI` or `cutforge config set-routing`):**
+  - `local_first` *(default)*: Studio automatically selects a running local LLM (`ollama` → `lmstudio`) and local `comfyui` visuals when available, or uses your configured Cloud API keys otherwise.
+  - `local_only` / `cloud_only`: pin Studio defaults to local-only or cloud-only providers.
+  - **No silent fallback preserved:** Selecting an offline local runtime or an unconfigured cloud provider always refuses loudly with actionable setup instructions and creates **no draft** (never falls back to `mock`).
+- **Settings API Key fix for Gemini Visual Plates:** `cutforge/gen/visual_gen.py` now reads Gemini keys saved in **Settings → API Keys** (`resolve_provider_key("gemini")`) in addition to `GEMINI_API_KEY`.
+
+```bash
+cutforge config local-check                                                     # probe Ollama, LM Studio & ComfyUI
+cutforge config set-local ollama --url http://127.0.0.1:11434 --model qwen2.5:7b
+cutforge config set-local comfyui --url http://127.0.0.1:8188 --video-workflow ./wan_api.json
+cutforge config set-routing local_first                                         # local_first | local_only | cloud_only
+cutforge movie plan "AI-driven cyborgs take over the orbital relay" --provider ollama
+cutforge movie compile drafts/movie_... --motion-backend comfyui
+```
+
+## Cloud Providers: AMD Cloud & Google Cloud (v2.12.0)
+
+Local (Ollama / LM Studio) remains the default on every fresh install. **AMD Cloud** and **Google Cloud** are opt-in first-class providers used **only when explicitly selected** — with the exact same no-silent-substitution, secrets-store-only, and approval-gate rules.
+
+- **AMD Cloud (`--provider amd-cloud`):**
+  - Standard remote **OpenAI-compatible** chat-completions contract (`/v1/chat/completions` + `/v1/models`) — works with Ollama, vLLM, or any OpenAI-compatible server running on your AMD Developer Cloud instance without any proprietary SDK.
+  - **Fields (Settings → API Keys / Cloud Providers or `cutforge config set-cloud amd-cloud`):** Base URL (`AMD_CLOUD_BASE_URL`), Model (`AMD_CLOUD_MODEL`), and optional API Key (`AMD_CLOUD_API_KEY`, stored in the local secrets store only when present, masked to the last 4 characters).
+  - **Test Connection:** probes `GET {base_url}/v1/models` and reports reachable + discovered model names, or a plain unreachable message naming the base URL.
+  - **Pre-generation header:** `Generating with: AMD Cloud · <model> — your AMD Developer Cloud instance`.
+- **Google Cloud (`--provider google-cloud`, Vertex AI):**
+  - Separate from the existing Gemini AI Studio provider (`--provider gemini`), targeting Vertex AI's regional/global `generateContent` endpoint (`/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent`).
+  - **Fields (Settings → API Keys / Cloud Providers or `cutforge config set-cloud google-cloud`):** Project ID (`GOOGLE_CLOUD_PROJECT`), Location (`GOOGLE_CLOUD_LOCATION`, e.g. `us-central1` or `global`), Model (`GOOGLE_CLOUD_MODEL`, e.g. `gemini-2.5-flash`), and API Key (`GOOGLE_CLOUD_API_KEY` / `VERTEX_API_KEY`, secrets store only, masked to the last 4 characters).
+  - **Test Connection:** runs a minimal authenticated probe against the configured project/location/model and reports plain-language success or failure (bad key, unknown project, or model unavailable in that location — zero raw dumps).
+  - **Pre-generation header:** `Generating with: Google Cloud · <model> — Vertex AI, project <id>`.
+- **Refusal & no silent substitution:** Selecting `amd-cloud` or `google-cloud` when unconfigured or unreachable refuses immediately with a plain message naming what is missing, how to fix it, and alternative providers you can choose manually — it never swaps to another provider or `mock`.
+
+```bash
+cutforge config set-cloud amd-cloud --url http://<amd-host>:8000 --model qwen3-32b
+cutforge config set-cloud google-cloud --project my-gcp-proj --location us-central1 --model gemini-2.5-flash --key-stdin
+cutforge config test-key amd-cloud
+cutforge config test-key google-cloud
+cutforge generate request.json --provider amd-cloud
+cutforge generate request.json --provider google-cloud
+```
+
+## Plate Screening, Bank Integrity, Measured-Geometry Speaking Shots & Model Lock (v2.13.0)
+
+v2.13.0 codifies four production-verified quality gates directly into `cutforge check`, `cutforge bank check`, and the plate-driven speaking-shot renderer:
+
+### 1. Plate Screening in `cutforge check`
+- **What it catches:** Before accepting animation on any speaking plate, `cutforge check` scans the sub-lip region below the measured lip line for discrete dark, mouth-scale geometry — whether organic (e.g., a dark beard tuft below the lower lip on a flesh plate) or mechanical (e.g., a dark slotted jaw hinge at chin level on a cyborg plate). Material and texture are ignored; geometry and contrast below the lip line are what articulate as a second mouth.
+- **Fixture-proven threshold:** Regions below `min(108, chin_ref - 36)` luminance with mouth-scale dimensions (`18%–140%` of mouth width, `>= 3%` of mouth area), at least `30` luminance units of surrounding contrast drop, and lighter chin surface below them (excluding continuous dark collars/necks) are flagged. Proven by calibration fixtures in `tests/plate_fixtures/`: `sub_lip_tuft.png` (FAIL), `slotted_jaw_hinge.png` (FAIL), and known-good plates (`banked_clean_flesh.png`, `banked_clean_cyborg.png`, `banked_open_mouth.png` — PASS).
+- **Hard-FAIL & visual evidence crops:** Any flagged plate causes `cutforge check` to exit non-zero, naming the segment, pair ID, plate filename, and flagged region coordinates. Every check writes marked full-face evidence crops to `<project_dir>/<safe_title>.check_evidence/`:
+  - `<seg_id>_plate_screen.png` — full-face crop with measured mouth box (green), lip line (cyan), jaw-hardware boundary (amber), and any flagged regions (red).
+  - `<seg_id>_speaking_peak1_t*.png`, `<seg_id>_speaking_peak2_t*.png`, `<seg_id>_speaking_closed_t*.png` — full-face crops sampled from the rendered clip at the audio energy envelope's peak jaw-drop moments plus one closed-mouth pause frame.
+- **Mask-frozen exemption preserved:** `mask_frozen: true` pairs (such as `btm-masked-host`) remain exempt from speaking animation and speaking-motion verification.
+
+### 2. Bank Integrity Table in `cutforge bank check`
+- `cutforge bank check` inspects every referenced asset path on every pair (all `avatar.assets` plus any `voice_ref_path`) and verifies the file exists on disk and is non-empty (`> 0` bytes).
+- Outputs a structured **Bank Integrity Table** (`Pair | Asset | Path | Status | Verdict`) showing `PRESENT`, `MISSING`, `EMPTY`, or `UNREADABLE` for every referenced file.
+- Any missing or empty referenced asset forces the pair verdict to **INCOMPLETE** (never `READY`) and exits non-zero, naming the pair and missing path. The check is strictly read-only — it never re-seeds, overwrites, or fabricates missing assets.
+
+### 3. Measured-Geometry Speaking Shots (Standard Path)
+- **Measured on the plate, never bbox-only:** Plate-driven speaking shots derive `measured_mouth_box`, `lip_line_y`, `lower_lip_y`, `jaw_pivot_y`, `jaw_hardware_zone_top_y`, and `mouth_is_open` directly from pixel contrast/edge analysis on the plate itself (using the bank's `mouth_box` only to focus the search window). The measured geometry record is written into `segments[].speaking_geometry` in `.report.json` and printed under `Speaking Geometry — Plate-Measured` in `.report.txt`.
+- **Warp-only on already-open mouths:** If plate measurement detects an already-open mouth (visible teeth / oral interior), animation runs strictly **warp-only** (`animation_mode: "warp_only"`), stretching the plate's own mouth interior. Explicitly requesting a synthetic painted oral cavity (`"speaking_painted_cavity": true`) on an open-mouth plate is refused with a named error (`PaintedCavityError`).
+- **Zero warp displacement in the jaw-hardware zone:** The vertical jaw-warp falloff reaches exactly `0.0` at or above `jaw_hardware_zone_top_y`, numerically verified before rendering (`hardware_zone_max_displacement_px == 0.0`) so chin hinges, slots, and vents never articulate with speech.
+
+### 4. Designated-Model Lock
+- A bank pair can be designated as **THE canonical model** for a named character. In `bank/bank.example.json`, **`presenter-cyborg-mark` is designated as the canonical model for `Cyborg Mark`** (recorded `2026-12-09`, locking out retired sleek variants).
+- Any `cutforge check` or `cutforge build` selecting a different pair or variant for a locked character **refuses** (exit non-zero), naming the character, the designated pair (with date and reason), and the attempted pair. Undesignated characters are unaffected.
+- A designation can be changed **only** by an explicit registry edit recorded with date and reason — never silently overridden by a project file, flag, or prompt:
+
+```bash
+cutforge bank designations
+cutforge bank designate "Cyborg Mark" presenter-cyborg-mark --reason "Owner ruling after canonical clip review"
+```
+
 ## Running Acceptance Tests
 
 ```bash
 python3 tests/run_all.py
 ```
 
-Runs all 46 acceptance tests completely offline (synthetic media + mock provider + local stub HTTP server + throwaway SQLite DBs):
+Runs all 118 acceptance tests completely offline (synthetic media + mock provider + local stub HTTP servers + throwaway SQLite DBs):
 - **Tests 1–6 (`tests/test_acceptance.py`, unmodified):** v1 core suite (240.84s Zelle rebuild, 60s splice, mid-render kill/restart, no-hand-duration, multi-error check, audio treatment/TTS/probe/`--only`/`--crossfade`/frames/fonts).
 - **Tests 7–12 (`tests/test_v1_1_acceptance.py`, unmodified):** v1.1 Anti-Loop suite (`caption_text`, visual treatments + cache, shipped Zelle example, cut-map phrase timings, loop-guard Detectors A & B, vertical DI reel).
 - **Tests 13–19 (`tests/test_v2_0_acceptance.py`, unmodified):** v2.0 Generative Studio suite (training end-to-end + `chapters.txt`, BTM 5-chapter + severity + anti-loop + zero loop-guard warnings, approval gate enforcement, provider contract tests against local stub HTTP server + single repair retry, gender/voice guard, secrets hygiene).
 - **Tests 20–22 (`tests/test_v2_1_bank.py`):** v2.1 Voice & Avatar Bank suite (seed registry validation + named failures for gender mismatch / missing asset / unapproved active fallback, fallback discipline hold vs approved fallback recording, `presenter_id` pair lock + compile).
-- **Tests 23–29 (`tests/test_v2_2_registry.py`):** v2.2 SQLite Character Registry suite (add → persist → restart → selectable, invalid voice rejected with zero DB trace, gender mismatch & cross-record conflict rejected, duplicate ID / case-insensitive name rejected, retire lifecycle, export/import round-trip + 9-pair seed import, canon gate enforcement).
+- **Tests 23–29 (`tests/test_v2_2_registry.py`):** v2.2 SQLite Character Registry suite (add → persist → restart → selectable, invalid voice rejected with zero DB trace, gender mismatch & cross-record conflict rejected, duplicate ID / case-insensitive name rejected, retire lifecycle, data-driven canonical seed import + export/import round-trip, canon gate enforcement).
 - **Tests 31–36 (`tests/test_v2_3_capture.py`):** v2.3 Capture suite (DirectShow/AVFoundation/V4L2 device-list parsing, cross-platform ffmpeg command construction, `--test-source` end-to-end probe, sequential `take-001`/`take-002` non-overwrite naming, mid-record interrupt safety, and presenter-take project build + capture provenance in build report).
 - **Tests 37–41 (`tests/test_v2_3_1_capture_ui.py`):** v2.3.1 Capture UI suite (UI-backend device enumeration contract, Record action engine wiring, TakeRegistry keep/retake-supersede/delete + confirmation + non-reusable take numbers, no-project guard, and mid-take view-exit finalize via the shared engine).
 - **Tests 42–49 (`tests/test_v2_4_composite.py`):** v2.4 Composite suite (pixel-verified chroma keying + despill, 3-layer stack order with alpha foreground plate, cache-key sensitivity across key/placement/layer inputs, strict validation errors without fallback, background loop & trim duration handling, Capture `TakeRegistry` take compositing + `visual_treatment` compatibility, shipped `examples/command_post.json` end-to-end build & frame check, and non-composite v2.3.1 report-shape parity).
+- **Tests 50–56 (`tests/test_v2_5_longform_webcam.py`):** v2.5 Long-Form Prompt-to-Video & Webcam Studio suite (15-min webcam-incorporated generation & compile with zero loop-guard warnings, 30-min baseline + 2-hour / 120-min multi-hour prompt generation & auto-scaled size cap, end-to-end CLI webcam + prompt video build & capture provenance, opt-in Gemini visual-plate generator + SHA-256 caching + secret hygiene, 2-stage chunked multi-chapter LLM generation for 15-min videos, Studio web UI Prompt Studio tab + 2-hour acceptance + approval gate enforcement, and built-in Windows SAPI TTS helper).
+- **Tests 57–63 (`tests/test_v2_5_preview_export.py`):** v2.5 Preview Player & Export suite (HTTP byte-range `206` seeking + project containment `403` + missing-file `404` + file immutability, single reused preview endpoint & player contract for master / web / rendered segments, Export dropdown disabled-before-build / enabled-after-build + exact attachment downloads, YouTube metadata mapping + `Unlisted` default reset + resumable upload + playlist + English SRT captions + master fallback notice against a local stub HTTP server, confirmation-gate enforcement + live cancel abort + quota/auth-expired/network error states, OAuth token-locality outside project folders / repo / reports / exported ZIP archives, and disconnected-first state making zero YouTube API calls).
+- **Tests 64–70 (`tests/test_v2_6_bank_add_character.py`):** v2.6 Bank Fix + Add Avatar/Character suite (canonical 14-pair seed + single-source byte-identical packaging staging, non-overwriting seed protection across empty / populated / upgraded registries, Add Avatar/Character UI completeness lifecycle + `bank check` parity + restart persistence with no project open, webcam Record inside Add Character reusing the single Capture engine + non-destructive Retake + frame grab & video-take avatar attach, manual unverified voice guardrail + TTS synthesis / explicit UI confirmation, delete confirmation & project-reference refusal, and export/import round-trip preserving UI-added pairs).
+- **Tests 71–76 (`tests/test_v2_7_speaking_shots.py`):** v2.7 Speaking Shots suite (calibration fixtures proving plate-driven speaking renders pass `cutforge check` while frozen-plate renders fail hard naming segment & pair, passthrough speaking clip pass vs static clip mislabeled as speaking fail, `mask_frozen: true` exemption on `btm-masked-host`, build/check refusal on speaking pairs missing `mouth_box`, `bank set-mouth-box` export/import round-trip, and speaking composite shot + Bank UI `mouth_box`/`mask_frozen` integration).
+- **Tests 77–83 (`tests/test_v2_8_movie.py`):** v2.8 Prompt-to-Movie suite (Mock-LLM end-to-end 2-scene cyborg mini-movie with title/shots/speaking/music/credits/SRT/`movie_report`, unbypassable approval gate across API & CLI, uncast character refusal & `--voice-only` bank-pair casting, tier bounds rejecting one-shot `feature` + `generation_estimate` honesty + no hand-typed durations, disclosed still-fallback pass vs undisclosed-fallback hard failure, mid-scene kill & restart-safe cache-reuse resume, and cycle-offset SSIM loop-territory `>= 0.88` hard failure + across-scene-boundary verification).
+- **Tests 84–90 (`tests/test_v2_9_ops_keys_clip.py`):** v2.9 Project Delete, Provider API Keys, No-Silent-Fallback, Bank-from-Clip & Bank Backup suite (two-step project delete/trash/restore/purge + cross-project reference warnings + active-build refusal + audit log, 4-provider local secrets store + `<=4`-char masking + env-var precedence + Muse Base URL + stubbed 200/401 Test Connection, canary-key leak scan across generation/logs/exports/ZIPs, no-silent-fallback refusal producing no draft + explicit `MOCK` & live Gemini provider/model stamping, Bank-from-Clip complete pair with plate/mouth-box/trimmed voice reference/provenance, silent-clip face-only `INCOMPLETE` + faceless refusal + audio-only voice-only `INCOMPLETE`, and portable Bank ZIP backup export → wipe → restore + adds-only re-import).
+- **Tests 91–92 (`tests/test_v2_9_1_ui_smoke.py`):** v2.9.1 UI Smoke & XSS Escaping suite (automated `audit_ui_script_scope` verifying `/static/ui-utils.js` loads before inline scripts with zero duplicate helpers, zero unresolved calls, and zero missing DOM IDs; real headless-Chromium DOM execution proving zero `ReferenceError` across Settings → API Keys 4 provider rows, Bank + Bank from Clip, and Projects + Delete/Trash/Restore; and hostile `<script>` / `"quoted" & <angled>` escaping proof with zero live `<script>` node).
+- **Tests 93–98 (`tests/test_v2_10_tailscale.py`):** v2.10.0 Tailscale Access suite (default OFF localhost-only binding + hard `0.0.0.0`/LAN refusal, stubbed `100.64.0.0/10` dual-listener exact binding + missing-IP honest status message, tailnet token-session gate `401` → `200` + `REMOTE_SESSION_START` IP-only ops log + localhost zero-token access, salted PBKDF2 token-at-rest + zero-hit canary scan across config/logs/projects/ZIP exports, Regenerate session invalidation + Revoke listener teardown, and remote `403` refusal on `/api/settings/tailscale*` + UI scope audit + CLI `--tailscale` parity).
+- **Tests 99–105 (`tests/test_v2_11_local_ai.py`):** v2.11.0 Hybrid Local-First Generative AI suite (local AI config persistence + routing modes + live probes against stub Ollama/LM Studio/ComfyUI + honest offline state, `OllamaProvider` end-to-end draft generation + stamping + offline refusal, `LMStudioProvider` Prompt-to-Movie `plan_movie` + offline refusal, `generate_comfyui_image` canvas-fitted PNG + SHA-256 caching + custom workflow placeholder substitution, `generate_comfyui_video` character-ref `/upload/image` + `compile_movie(..., motion_backend="comfyui")` + honest still-fallback disclosure, Gemini visual-plate Settings key resolution, and Studio UI `/api/settings/local-ai*` + `/api/studio/config` hybrid local-first selection + UI scope audit + CLI `config local-check` parity).
+- **v2.12.0 Cloud Providers suite (`tests/test_v2_12_cloud_providers.py`, 6 tests):** `test_amd_provider_config` (Base URL/Model/optional API Key save & load, masking, `/v1/models` probe, canary isolation), `test_gcp_provider_config` (Vertex AI Project ID/Location/Model/API Key separate from Gemini AI Studio, plain-language success/401/404 probe, canary isolation), `test_amd_generation` (stub OpenAI-compatible `/v1/chat/completions`, `amd-cloud` + model + truth header stamping, zero key leak), `test_gcp_generation` (stub Vertex AI endpoint URL targeting project/location/model, `google-cloud` + model + truth header stamping, zero key leak), `test_cloud_no_silent_substitution` (selected-but-unconfigured/unreachable refuses and invokes zero other providers), and `test_local_still_default` (fresh config defaults to Local even when cloud providers are configured).
+- **v2.13.0 Quality Gates suite (`tests/test_v2_13_quality_gates.py`, 10 tests):** `test_plate_screening_tuft_fails` (sub-lip beard tuft calibration fixture fails `cutforge check` with coordinates & evidence crop), `test_plate_screening_hinge_fails` (slotted jaw hinge calibration fixture fails `cutforge check`), `test_plate_screening_banked_pass` (known-good flesh, cyborg, and open-mouth plates pass screening with marked full-face crops on disk), `test_speaking_evidence_peak_crops` (rendered speaking check emits plate screen + peak jaw-drop + closed-mouth full-face crops), `test_bank_integrity_missing_file` (missing & 0-byte referenced assets fail `bank check` loudly as `INCOMPLETE` in the per-pair integrity table), `test_bank_integrity_all_present` (all referenced assets present passes with complete integrity table), `test_speaking_geometry_measured` (plate-measured geometry refined off loose seed box and recorded in JSON/TXT build reports), `test_no_painted_cavity_on_open_mouth` (open-mouth plate builds warp-only and refuses painted cavity with named error), `test_warp_falloff_above_jaw` (numerical and pixel-exact `0.0` displacement in measured jaw-hardware zone at full jaw drop), and `test_model_lock_refuses_substitute` (`Cyborg Mark` locked to `presenter-cyborg-mark` in canonical seed, substitute refused naming character/designated/attempted, designated pair builds clean, explicit `bank designate` updates lock).

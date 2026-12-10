@@ -45,6 +45,7 @@ def compute_segment_cache_key(
     visual_start: float = 0.0,
     visual_treatment: VisualTreatmentSpec | None = None,
     composite: dict[str, Any] | None = None,
+    speaking: dict[str, Any] | None = None,
     tool_version: str = __version__,
 ) -> str:
     """Compute the deterministic render cache key for a single segment."""
@@ -63,4 +64,6 @@ def compute_segment_cache_key(
     }
     if composite is not None:
         payload["composite"] = composite
+    if speaking is not None:
+        payload["speaking"] = speaking
     return sha256_json(payload)[:24]
