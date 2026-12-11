@@ -1539,16 +1539,17 @@ function renderScenesList() {
 async function refreshFinishedOutputs() {
   try {
     const out = await apiFetch("/api/preview/outputs");
-    state.hasOutputs = Boolean(out.has_outputs);
+    const outsObj = (out && out.outputs && !Array.isArray(out.outputs)) ? out.outputs : null;
+    const primary = out.primary_output || (outsObj && ((outsObj.web && outsObj.web.exists && outsObj.web) || (outsObj.master && outsObj.master.exists && outsObj.master))) || (Array.isArray(out.outputs) ? (out.outputs.find((o) => o.kind === "web") || out.outputs[0]) : null);
+    state.hasOutputs = Boolean(out.export_enabled || out.has_outputs) && Boolean(primary);
     const playBtn = document.getElementById("playFinishedBtn");
     const dlLink = document.getElementById("downloadFinishedLink");
     const ytBtn = document.getElementById("shareYoutubeBtn");
-    if (state.hasOutputs && out.outputs && out.outputs.length) {
-      const pref = out.outputs.find((o) => o.kind === "web") || out.outputs[0];
+    if (state.hasOutputs && primary) {
       playBtn.classList.remove("hidden");
-      playBtn.setAttribute("data-url", pref.preview_url);
+      playBtn.setAttribute("data-url", primary.preview_url);
       dlLink.classList.remove("hidden");
-      dlLink.href = pref.download_url;
+      dlLink.href = primary.download_url || "/api/export/download?kind=default";
       ytBtn.classList.remove("hidden");
     } else {
       playBtn.classList.add("hidden");

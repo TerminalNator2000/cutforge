@@ -1,8 +1,8 @@
-; Inno Setup 6 script for CutForge Video Studio 2.14.2 (per-user Windows appliance)
+; Inno Setup 6 script for CutForge Video Studio 2.14.3 (per-user Windows appliance)
 
 #define MyAppName "CutForge Video Studio"
 #define MyAppShortName "CutForge"
-#define MyAppVersion "2.14.2"
+#define MyAppVersion "2.14.3"
 #define MyAppPublisher "DDSLV"
 #define MyAppExeName "CutForge.exe"
 

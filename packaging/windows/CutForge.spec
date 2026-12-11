@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir build specification for CutForge Video Studio 2.14.2."""
+"""PyInstaller --onedir build specification for CutForge Video Studio 2.14.3."""
 
 from pathlib import Path
 

@@ -14,7 +14,12 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from .media import FFmpegError, probe_media, run_ffmpeg
-from .preview_export import PreviewAccessError, PreviewNotFoundError
+from .preview_export import (
+    PreviewAccessError,
+    PreviewNotFoundError,
+    find_finished_video,
+    find_finished_video_details,
+)
 from .project_ops import discover_workspace_projects
 from .schema import (
     MAX_LIVE_EDIT_SPEED,
@@ -466,11 +471,9 @@ def extract_first_frame_thumbnail(project_path: Path, out_png: Path) -> Path:
     try:
         data = json.loads(resolved.read_text(encoding="utf-8"))
         title = str(data.get("title") or title)
-        paths = get_project_paths(resolved, title)
-        for cand in (paths.web_path, paths.master_path):
-            if cand.is_file() and cand.stat().st_size > 0:
-                media_cand = cand
-                break
+        found_finished = find_finished_video(resolved)
+        if found_finished is not None:
+            media_cand = found_finished
         if media_cand is None:
             for seg in data.get("segments") or []:
                 if not isinstance(seg, dict):
@@ -542,20 +545,21 @@ def list_home_video_cards(workspace_dir: Path) -> list[dict[str, Any]]:
         total_dur: float | None = None
         scene_count = 0
         has_output = False
+        finished_path: Path | None = None
+        finder_source = "none"
         try:
             data = json.loads(proj_path.read_text(encoding="utf-8"))
             title = str(data.get("title") or title)
             segs = [s for s in (data.get("segments") or []) if isinstance(s, dict)]
             scene_count = len(segs)
-            paths = get_project_paths(proj_path, title)
-            if (paths.web_path.is_file() and paths.web_path.stat().st_size > 0) or (
-                paths.master_path.is_file() and paths.master_path.stat().st_size > 0
-            ):
+            match = find_finished_video_details(proj_path)
+            finished_path = match.primary
+            finder_source = match.source
+            if finished_path is not None:
                 status = "Done"
                 has_output = True
-                out_file = paths.web_path if paths.web_path.is_file() else paths.master_path
                 try:
-                    info = probe_media(out_file)
+                    info = probe_media(finished_path)
                     total_dur = info.duration
                 except FFmpegError:
                     total_dur = None
@@ -590,6 +594,8 @@ def list_home_video_cards(workspace_dir: Path) -> list[dict[str, Any]]:
                 "duration_seconds": round(total_dur, 2) if total_dur else None,
                 "duration_human": human_duration(total_dur),
                 "has_output": has_output,
+                "playable_path": str(finished_path) if finished_path is not None else None,
+                "finder_source": finder_source,
                 "play_url": play_url,
                 "thumb_slug": safe_filename(f"{proj_path.parent.name}_{title}"),
             }
@@ -597,8 +603,40 @@ def list_home_video_cards(workspace_dir: Path) -> list[dict[str, Any]]:
     return cards
 
 
+def check_library_videos(workspace_dir: Path) -> list[dict[str, Any]]:
+    """Inspect every video in `workspace_dir` for `cutforge videos check`."""
+    rows: list[dict[str, Any]] = []
+    for card in list_home_video_cards(workspace_dir):
+        found = bool(card.get("has_output") and card.get("playable_path"))
+        rows.append(
+            {
+                "title": card["title"],
+                "name": card["name"],
+                "project_path": card["path"],
+                "status": card["status"],
+                "found": found,
+                "playable_path": card["playable_path"] if found else "none",
+                "finder_source": card.get("finder_source") or "none",
+            }
+        )
+    return rows
+
+
+def format_videos_check(rows: list[dict[str, Any]], *, workspace_dir: Path | None = None) -> str:
+    """Format plain one-line-per-video diagnostic output for `cutforge videos check`."""
+    if not rows:
+        loc = f" in {workspace_dir.resolve()}" if workspace_dir is not None else ""
+        return f"No videos found{loc}."
+    lines: list[str] = []
+    for row in rows:
+        verdict = "found" if row["found"] else "none"
+        path_str = row["playable_path"] if row["found"] else "none"
+        lines.append(f"{row['title']} | status={row['status']} | playable={verdict} | path={path_str}")
+    return "\n".join(lines)
+
+
 def resolve_video_play_file(workspace_dir: Path, project_path_str: str) -> Path:
-    """Resolve the finished MP4 (web encode preferred, else master) for a home video card.
+    """Resolve the finished playable video file for a home card using the single canonical finder.
 
     Enforces strict confinement inside `workspace_dir` (raises PreviewAccessError on escape
     and PreviewNotFoundError when the video or its finished file does not exist).
@@ -622,20 +660,13 @@ def resolve_video_play_file(workspace_dir: Path, project_path_str: str) -> Path:
     if not cand.is_file():
         raise PreviewNotFoundError("That video couldn't be found.")
 
-    try:
-        data = json.loads(cand.read_text(encoding="utf-8"))
-        title = str(data.get("title") or cand.parent.name)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise PreviewNotFoundError("That video file couldn't be opened.") from exc
-
-    paths = get_project_paths(cand, title)
-    for out_cand in (paths.web_path, paths.master_path):
-        if out_cand.is_file() and out_cand.stat().st_size > 0:
-            resolved_out = out_cand.resolve()
-            try:
-                resolved_out.relative_to(ws_root)
-            except ValueError as exc:
-                raise PreviewAccessError("That video is outside your videos folder.") from exc
-            return resolved_out
+    found = find_finished_video(cand)
+    if found is not None:
+        resolved_out = found.resolve()
+        try:
+            resolved_out.relative_to(ws_root)
+        except ValueError as exc:
+            raise PreviewAccessError("That video is outside your videos folder.") from exc
+        return resolved_out
 
     raise PreviewNotFoundError("This video doesn't have a finished file to play yet.")

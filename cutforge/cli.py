@@ -73,6 +73,7 @@ from .capture import (
     record_capture,
 )
 from .capture_ui import serve_capture_ui
+from .live_edit import check_library_videos, format_videos_check
 from .tailscale_access import TailscaleConfigError
 from .cards import FontNotFoundError
 from .gen.compile import compile_draft
@@ -485,6 +486,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ppurge.add_argument("--workspace", type=Path, default=Path.cwd(), help="Workspace directory.")
     p_ppurge.add_argument("--confirm", action="store_true", help="Explicit permanent-delete confirmation flag.")
     p_ppurge.add_argument("--confirm-name", default=None, help="Exact project name/title to confirm permanent delete.")
+
+    # --- v2.14.3 Library Video Diagnostics ---
+    p_videos = sub.add_parser(
+        "videos",
+        help="Inspect videos in your CutForge library and verify finished playable files.",
+    )
+    videos_sub = p_videos.add_subparsers(dest="videos_command", required=True)
+    p_vchk = videos_sub.add_parser(
+        "check",
+        help="List every video in the library with status, playable verdict, and path found (or 'none').",
+    )
+    p_vchk.add_argument("--workspace", type=Path, default=Path.cwd(), help="Library/workspace directory (default: current directory).")
 
     # --- v2.8 Prompt-to-Movie (Generative Studio: full film from a single prompt) ---
     p_movie = sub.add_parser(
@@ -1205,6 +1218,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"SAVED AI ROUTING MODE: {cfg['routing_mode']}")
                 return 0
             parser.error(f"Unknown config subcommand: {cc}")
+            return 2
+
+        if args.command == "videos":
+            if args.videos_command == "check":
+                ws = args.workspace.resolve()
+                rows = check_library_videos(ws)
+                print(format_videos_check(rows, workspace_dir=ws))
+                return 0
+            parser.error(f"Unknown videos subcommand: {args.videos_command}")
             return 2
 
         if args.command == "project":
