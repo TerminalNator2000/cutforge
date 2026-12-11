@@ -8,7 +8,7 @@ import os
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from . import __version__
 from .bank import (
@@ -121,9 +121,12 @@ class PlannedSegment:
     cached_render_path: Path
     composite_layers: PlannedCompositeLayers | None = None
     speaking: PlannedSpeakingSpec | None = None
+    effective_duration: float | None = None
 
     @property
     def duration(self) -> float:
+        if self.effective_duration is not None:
+            return self.effective_duration
         return self.narration.probed_duration
 
     @property
@@ -1237,7 +1240,25 @@ def plan_project(
             v_hash = visual_hash_cache[v_path]
 
         narration = prepare_segment_narration(project, seg, paths.cache_dir)
-        dur = narration.probed_duration
+        base_dur = narration.probed_duration
+        eff_dur: float | None = None
+        dur = base_dur
+        if seg.has_live_edit_overrides:
+            t_in = max(0.0, seg.trim_in or 0.0)
+            t_out = seg.trim_out if seg.trim_out is not None else base_dur
+            if t_in >= base_dur:
+                post_probe_errors.append(
+                    ValidationIssue(
+                        "error",
+                        f"segment '{seg.id}'.trim_in",
+                        f"trim_in ({t_in:.2f}s) must be less than probed duration ({base_dur:.2f}s).",
+                    )
+                )
+            else:
+                clamped_out = min(base_dur, t_out)
+                trimmed_span = max(0.05, clamped_out - t_in)
+                eff_dur = round(trimmed_span / float(seg.speed), 6)
+                dur = eff_dur
         probed_durations[seg.id] = dur
 
         for c_idx, card in enumerate(seg.cards):
@@ -1328,6 +1349,7 @@ def plan_project(
             visual_treatment=seg.visual_treatment,
             composite=composite_cache_payload,
             speaking=speaking_cache_payload,
+            live_edit=seg.live_edit_cache_dict(),
             tool_version=__version__,
         )
         cached_render_path = segments_cache_dir / f"{seg.id}_{cache_key}.mp4"
@@ -1344,6 +1366,7 @@ def plan_project(
                 cached_render_path=cached_render_path,
                 composite_layers=comp_layers,
                 speaking=speaking_plan,
+                effective_duration=eff_dur,
             )
         )
 
@@ -1430,11 +1453,12 @@ def _build_visual_filter_chain(
     W, H, FPS = p.width, p.height, p.fps
     dur = seg.duration
     mode = seg.spec.visual.mode
-    start = seg.spec.visual.start
+    has_live_edit = seg.spec.has_live_edit_overrides
+    start = seg.spec.trim_in if (has_live_edit and seg.spec.trim_in is not None) else seg.spec.visual.start
     vt = seg.spec.visual_treatment
 
-    # Untreated v1 fast-path (bit-for-bit v1 filtergraph shape)
-    if vt is None and start == 0.0:
+    # Untreated v1 fast-path (bit-for-bit v1 filtergraph shape; never altered for default segments)
+    if vt is None and start == 0.0 and not has_live_edit:
         if mode == "loop":
             in_args = ["-stream_loop", "-1", "-i", str(seg.visual_path)]
             vf = (
@@ -1478,8 +1502,8 @@ def _build_visual_filter_chain(
             return in_args, vf
         raise BuildError(f"Unsupported visual mode: {mode!r}")
 
-    # Treated / start-offset path (v1.1)
-    speed = vt.speed if vt is not None else 1.0
+    # Treated / start-offset / Live Edit path (v1.1 + v2.14)
+    speed = (vt.speed if vt is not None else 1.0) * (seg.spec.speed if has_live_edit else 1.0)
     mirror = vt.mirror if vt is not None else False
     zoom = vt.zoom if vt is not None else ZoomSpec("none", 0.0)
     zoom_specified = vt.zoom_specified if vt is not None else False
@@ -1639,6 +1663,42 @@ def _build_visual_filter_chain(
         return in_args, f"[0:v]{','.join(filters)}[vbase]"
 
     raise BuildError(f"Unsupported visual mode: {mode!r}")
+
+
+def build_segment_audio_filter(
+    seg: PlannedSegment,
+    audio_idx: int,
+) -> tuple[str | None, str]:
+    """Build optional audio filtergraph for non-destructive Live Edit (trim/speed/volume).
+
+    Returns `(filter_string_or_None, audio_map_spec)`.
+    A segment with all-default Live Edit fields returns `(None, f"{audio_idx}:a:0")` — zero new filters.
+    """
+    if not seg.spec.has_live_edit_overrides:
+        return None, f"{audio_idx}:a:0"
+
+    chain: list[str] = []
+    t_in = seg.spec.trim_in
+    t_out = seg.spec.trim_out
+    if (t_in is not None and t_in > 0.0) or t_out is not None:
+        parts: list[str] = []
+        if t_in is not None and t_in > 0.0:
+            parts.append(f"start={t_in:.6f}")
+        if t_out is not None:
+            parts.append(f"end={t_out:.6f}")
+        chain.append("atrim=" + ":".join(parts))
+        chain.append("asetpts=PTS-STARTPTS")
+
+    if abs(seg.spec.speed - 1.0) >= 1e-6:
+        # Live Edit speed is bounded to [0.5, 2.0], which ffmpeg's atempo handles natively in one stage.
+        chain.append(f"atempo={seg.spec.speed:.6f}")
+
+    if abs(seg.spec.volume - 1.0) >= 1e-6:
+        chain.append(f"volume={seg.spec.volume:.6f}")
+
+    if not chain:
+        return None, f"{audio_idx}:a:0"
+    return f"[{audio_idx}:a:0]{','.join(chain)}[abase]", "[abase]"
 
 
 def _build_composite_filter_chain(
@@ -1961,6 +2021,10 @@ def render_segment(
         )
         current_label = next_label
 
+    audio_filter, audio_map = build_segment_audio_filter(seg, audio_idx)
+    if audio_filter is not None:
+        filter_parts.append(audio_filter)
+
     tmp_path = atomic_tmp_path(seg.cached_render_path)
     args.extend(
         [
@@ -1969,7 +2033,7 @@ def render_segment(
             "-map",
             current_label,
             "-map",
-            f"{audio_idx}:a:0",
+            audio_map,
             "-c:v",
             "libx264",
             "-preset",
@@ -2126,11 +2190,7 @@ def assemble_master(plan: EpisodePlan) -> MediaInfo:
     tmp_master = atomic_tmp_path(master_path)
 
     if not p.crossfade or len(plan.segments) == 1:
-        episode_audio_path, _ = build_episode_narration(
-            [seg.narration for seg in plan.segments],
-            gap_seconds=p.gap_seconds,
-            cache_dir=plan.paths.cache_dir,
-        )
+        any_live_edit = any(seg.spec.has_live_edit_overrides for seg in plan.segments)
 
         concat_files: list[Path] = []
         for idx, seg in enumerate(plan.segments):
@@ -2145,32 +2205,65 @@ def assemble_master(plan: EpisodePlan) -> MediaInfo:
             encoding="utf-8",
         )
 
-        run_ffmpeg(
-            [
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_list_path),
-                "-i",
-                str(episode_audio_path),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "copy",
-                "-movflags",
-                "+faststart",
-                "-f",
-                "mp4",
-                str(tmp_master),
-            ],
-            description="assemble master (stream copy)",
-        )
+        if any_live_edit:
+            # Preserve per-segment Live Edit audio (atrim / atempo / volume) directly from segment renders.
+            run_ffmpeg(
+                [
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list_path),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    "-f",
+                    "mp4",
+                    str(tmp_master),
+                ],
+                description="assemble master (live-edit stream copy)",
+            )
+        else:
+            episode_audio_path, _ = build_episode_narration(
+                [seg.narration for seg in plan.segments],
+                gap_seconds=p.gap_seconds,
+                cache_dir=plan.paths.cache_dir,
+            )
+
+            run_ffmpeg(
+                [
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list_path),
+                    "-i",
+                    str(episode_audio_path),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    "-f",
+                    "mp4",
+                    str(tmp_master),
+                ],
+                description="assemble master (stream copy)",
+            )
     else:
         cf = p.crossfade_seconds
         args: list[str] = []
@@ -2424,8 +2517,17 @@ def build_project(
     gap_override: float | None = None,
     crossfade_override: bool | None = None,
     db_path: Path | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> BuildReport:
     """Execute the full deterministic CutForge build pipeline."""
+    def _emit_progress(message: str, current: int, total: int) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(message, current, total)
+            except Exception:
+                pass
+
+    _emit_progress("Adding voices…", 0, 1)
     # Step 1: Validate, probe, and plan
     plan = plan_project(
         project_path,
@@ -2462,7 +2564,9 @@ def build_project(
     cache_hits = 0
     cache_misses = 0
 
-    for seg in plan.segments:
+    total_segs = max(1, len(plan.segments))
+    for seg_i, seg in enumerate(plan.segments, start=1):
+        _emit_progress(f"Building scene {seg_i} of {total_segs}…", seg_i, total_segs + 2)
         cap_prov = load_capture_provenance(seg.visual_path)
         if cap_prov is None:
             narr_audio_path = seg.spec.resolve_narration_audio(plan.project.base_dir)
@@ -2537,6 +2641,7 @@ def build_project(
     srt_path_str: str | None = None
 
     if only_set is None:
+        _emit_progress("Finishing…", total_segs + 1, total_segs + 2)
         # Step 4: Assemble master
         print("Assembling master...")
         master_info = assemble_master(plan)

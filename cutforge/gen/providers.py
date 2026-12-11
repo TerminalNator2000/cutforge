@@ -18,10 +18,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..local_ai import (
+    LocalModelSelectionError,
     probe_lmstudio,
     probe_ollama,
     resolve_lmstudio_settings,
     resolve_ollama_settings,
+    select_local_ollama_model,
 )
 from ..provider_config import (
     DEFAULT_MUSE_BASE_URL,
@@ -297,6 +299,8 @@ class GeminiProvider(BaseProvider):
         data = _post_json_with_retry(url, auth_headers, payload, secrets_to_redact=secrets)
 
         candidates = data.get("candidates") or []
+        block_reason = ((data.get("promptFeedback") or {}).get("blockReason") or "").strip()
+        finish_reason = (candidates[0].get("finishReason") or "").strip() if (candidates and isinstance(candidates[0], dict)) else ""
         text_parts: list[str] = []
         if candidates and isinstance(candidates[0], dict):
             content = candidates[0].get("content") or {}
@@ -304,6 +308,12 @@ class GeminiProvider(BaseProvider):
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
                     text_parts.append(part["text"])
         raw_text = "\n".join(text_parts).strip()
+        if not raw_text and (block_reason or finish_reason.upper() in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST")):
+            reason_lbl = block_reason or finish_reason
+            raise ProviderError(
+                f"External provider '{self.name}' ({self.model}) declined this request (provider limit: {reason_lbl}). "
+                "CutForge will not silently substitute a tamer script or another provider — choose a local or alternate provider manually if needed."
+            )
 
         usage_meta = data.get("usageMetadata") or {}
         usage = {
@@ -383,6 +393,12 @@ class ClaudeProvider(BaseProvider):
             if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
                 text_parts.append(block["text"])
         raw_text = "\n".join(text_parts).strip()
+        stop_reason = str(data.get("stop_reason") or "").strip().lower()
+        if not raw_text and stop_reason == "refusal":
+            raise ProviderError(
+                f"External provider '{self.name}' ({self.model}) declined this request (provider limit: refusal). "
+                "CutForge will not silently substitute a tamer script or another provider — choose a local or alternate provider manually if needed."
+            )
 
         u_raw = data.get("usage") or {}
         in_tok = int(u_raw.get("input_tokens") or 0)
@@ -554,29 +570,43 @@ class MuseProvider(BaseProvider):
 
 
 class OllamaProvider(BaseProvider):
-    """Local zero-API-key Ollama provider (`--provider ollama`) via /api/chat."""
+    """Unified Local/Ollama provider (`--provider local` or `--provider ollama`) via /api/tags + /api/chat.
 
-    name = "ollama"
+    Always discovers installed models from `/api/tags`, selects strictly from installed models
+    (configured tag -> highest installed Qwen -> first installed), and refuses loudly with the
+    exact installed list if the server is unreachable, empty, or the configured tag is missing.
+    Never silently falls back to cloud or mock.
+    """
 
-    def __init__(self, *, model: str | None = None, base_url: str | None = None) -> None:
+    name = "local"
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        base_url: str | None = None,
+        provider_name: str = "local",
+    ) -> None:
         eff = resolve_ollama_settings()
+        self.name = (provider_name or "local").strip().lower()
         self.base_url = (base_url or eff["base_url"]).rstrip("/")
-        self.model = (model or eff["model"] or "").strip()
+        self.configured_model = (model if model is not None else eff["model"] or "").strip()
+        self.model = self.configured_model
 
     def _resolve_auth_headers(self) -> tuple[dict[str, str], tuple[str, ...]]:
-        probe = probe_ollama(base_url=self.base_url)
+        probe = probe_ollama(base_url=self.base_url, configured_model=self.configured_model)
         if not probe["reachable"]:
             raise ProviderAuthError(
-                f"Ollama is not running at {self.base_url}. {probe['message']} "
-                "Generation refused — CutForge never silently falls back to mock."
+                f"Ollama is not reachable at {self.base_url}. {probe['message']} "
+                "Installed models: none (server unreachable). "
+                "Generation refused — CutForge never silently falls back to cloud or mock."
             )
-        if not probe["ready"]:
-            raise ProviderAuthError(
-                f"Ollama is running at {self.base_url} but has no models installed. "
-                "Run `ollama pull qwen2.5:7b` (or select an installed model in Settings -> Local AI)."
-            )
-        if not self.model:
-            self.model = str(probe.get("selected_model") or probe["models"][0])
+        installed = list(probe.get("models") or [])
+        try:
+            selected, _reason = select_local_ollama_model(installed, configured_model=self.configured_model)
+        except LocalModelSelectionError as exc:
+            raise ProviderAuthError(str(exc)) from exc
+        self.model = selected
         return {}, ()
 
     def generate(
@@ -935,6 +965,8 @@ class GoogleCloudProvider(BaseProvider):
             ) from None
 
         candidates = data.get("candidates") or []
+        block_reason = ((data.get("promptFeedback") or {}).get("blockReason") or "").strip()
+        finish_reason = (candidates[0].get("finishReason") or "").strip() if (candidates and isinstance(candidates[0], dict)) else ""
         text_parts: list[str] = []
         if candidates and isinstance(candidates[0], dict):
             content = candidates[0].get("content") or {}
@@ -942,6 +974,12 @@ class GoogleCloudProvider(BaseProvider):
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
                     text_parts.append(part["text"])
         raw_text = "\n".join(text_parts).strip()
+        if not raw_text and (block_reason or finish_reason.upper() in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST")):
+            reason_lbl = block_reason or finish_reason
+            raise ProviderError(
+                f"External provider '{self.name}' ({self.model}) declined this request (provider limit: {reason_lbl}). "
+                "CutForge will not silently substitute a tamer script or another provider — choose a local or alternate provider manually if needed."
+            )
 
         usage_meta = data.get("usageMetadata") or {}
         usage = {
@@ -1936,8 +1974,8 @@ def get_provider(name: str | None = None, *, model: str | None = None) -> BasePr
         chosen = "google-cloud"
     if chosen not in VALID_PROVIDERS:
         raise ProviderError(f"Unknown provider {chosen!r}; expected one of: {', '.join(VALID_PROVIDERS)}.")
-    if chosen == "ollama":
-        return OllamaProvider(model=model)
+    if chosen in ("local", "ollama"):
+        return OllamaProvider(model=model, provider_name=chosen)
     if chosen == "lmstudio":
         return LMStudioProvider(model=model)
     if chosen == "amd-cloud":

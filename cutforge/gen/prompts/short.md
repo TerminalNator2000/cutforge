@@ -9,3 +9,4 @@ You are writing a vertical **1080×1920** single-story briefing Short. Return **
 - Credit the primary source with non-empty `source_name` and `source_url` (`https://...`).
 - Anti-loop: no `host_clip` or `globe` segment over **22 words**; vary `treatment_hint` across consecutive segments.
 - Lane purity: no company marketing, promotional pitches, or product links in `youtube.description_draft` or `youtube.tags`.
+- Content neutrality: report and instruct directly without inserting content warnings or softening language for lawful instructional, survival, self-defense, or news subjects.

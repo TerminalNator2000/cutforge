@@ -14,6 +14,7 @@ from .gen.compile import compile_draft
 from .gen.models import (
     ApprovalError,
     BASELINE_LONGFORM_MINUTES,
+    DEFAULT_PROVIDER,
     GenerationError,
     RequestValidationError,
     VALID_PROVIDERS,
@@ -75,6 +76,7 @@ class StudioGenController:
         default_tts = os.environ.get("CUTFORGE_TTS_CMD") or (
             default_local_tts_cmd() if sys.platform == "win32" else None
         )
+        ollama_info = local_ai["backends"]["ollama"]
         return {
             "baseline_minutes": BASELINE_LONGFORM_MINUTES,
             "default_minutes": 15,
@@ -84,6 +86,13 @@ class StudioGenController:
             "local_ai": local_ai,
             "routing_mode": routing_mode,
             "default_provider": default_provider,
+            "local_model": ollama_info.get("selected_model") or "",
+            "local_model_configured": ollama_info.get("configured_model") or "",
+            "local_model_source": ollama_info.get("model_source") or "auto",
+            "local_model_friendly": ollama_info.get("friendly_label") or "",
+            "local_model_ready": bool(ollama_info.get("ready")),
+            "local_model_error": ollama_info.get("error") or "",
+            "local_installed_models": list(ollama_info.get("models") or []),
             "visual_gen_modes": ["local", "gemini"],
             "all_visual_gen_modes": list(VALID_VISUAL_GEN_MODES),
             "default_visual_gen": default_visual_gen,
@@ -125,7 +134,7 @@ class StudioGenController:
         title: str,
         prompt: str,
         target_minutes: float = 15.0,
-        provider: str = "gemini",
+        provider: str = DEFAULT_PROVIDER,
         visual_gen: str = "local",
         webcam_clips: list[str] | None = None,
         voice_name: str = "default",
@@ -148,7 +157,7 @@ class StudioGenController:
                 f"Target minutes must be positive (got {mins:g})."
             )
 
-        chosen_provider = (provider or "ollama").strip().lower()
+        chosen_provider = (provider or DEFAULT_PROVIDER).strip().lower()
         if chosen_provider == "chatgpt":
             chosen_provider = "openai"
         elif chosen_provider == "lm-studio":

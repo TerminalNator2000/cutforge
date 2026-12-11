@@ -14,6 +14,7 @@ from ..schema import THEMES
 
 VALID_TEMPLATES: tuple[str, ...] = ("training", "behind-the-mask", "short", "reel", "longform")
 VALID_PROVIDERS: tuple[str, ...] = (
+    "local",
     "ollama",
     "lmstudio",
     "amd-cloud",
@@ -24,7 +25,7 @@ VALID_PROVIDERS: tuple[str, ...] = (
     "muse",
     "mock",
 )
-DEFAULT_PROVIDER = "gemini"
+DEFAULT_PROVIDER = "local"
 VALID_VISUAL_GEN_MODES: tuple[str, ...] = ("local", "comfyui", "gemini")
 BASELINE_LONGFORM_MINUTES = 30.0
 

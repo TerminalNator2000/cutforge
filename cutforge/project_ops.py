@@ -253,6 +253,7 @@ def _determine_project_removal_targets(
         paths.srt_path,
         paths.report_json_path,
         paths.report_txt_path,
+        project_path.parent / ".cutforge_thumbs" / f"{project_path.stem}.thumb.png",
     ]
     targets = [c.resolve() for c in candidates if c.exists()]
     return "artifacts", targets

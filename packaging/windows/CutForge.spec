@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir build specification for CutForge Video Studio 2.13.0."""
+"""PyInstaller --onedir build specification for CutForge Video Studio 2.14.2."""
 
 from pathlib import Path
 
@@ -39,6 +39,8 @@ a = Analysis(
         "cutforge.tailscale_access",
         "cutforge.capture",
         "cutforge.capture_ui",
+        "cutforge.live_edit",
+        "cutforge.simple_studio_ui",
         "cutforge.preview_export",
         "cutforge.youtube_upload",
         "cutforge.studio_gen_api",

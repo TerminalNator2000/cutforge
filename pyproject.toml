@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cutforge"
-version = "2.13.1"
+version = "2.14.2"
 description = "Local, CLI-first, deterministic video assembly studio with restart-safe caching."
 readme = "README.md"
 requires-python = ">=3.10"

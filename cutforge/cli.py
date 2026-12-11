@@ -58,6 +58,8 @@ from .local_ai import (
     VALID_LOCAL_BACKENDS,
     VALID_ROUTING_MODES,
     format_local_ai_check,
+    format_local_model_check,
+    run_local_model_check,
     set_routing_mode,
     update_local_backend_config,
 )
@@ -74,7 +76,7 @@ from .capture_ui import serve_capture_ui
 from .tailscale_access import TailscaleConfigError
 from .cards import FontNotFoundError
 from .gen.compile import compile_draft
-from .gen.models import GenerationError, VALID_PROVIDERS, VALID_VISUAL_GEN_MODES, redact_secrets
+from .gen.models import DEFAULT_PROVIDER, GenerationError, VALID_PROVIDERS, VALID_VISUAL_GEN_MODES, redact_secrets
 from .gen.movie import (
     cast_movie_character,
     compile_movie,
@@ -504,7 +506,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mplan.add_argument("--tone", default="cinematic sci-fi thriller", help="Tone or genre.")
     p_mplan.add_argument("--aspect", default="16:9", help="Aspect ratio (16:9, 9:16, 1:1, or WxH).")
-    p_mplan.add_argument("--provider", choices=VALID_PROVIDERS, default="gemini", help="LLM provider (default: gemini).")
+    p_mplan.add_argument(
+        "--provider",
+        choices=VALID_PROVIDERS,
+        default=DEFAULT_PROVIDER,
+        help=f"LLM provider (default: {DEFAULT_PROVIDER}).",
+    )
     p_mplan.add_argument("--model", default=None, help="Optional LLM model override.")
     p_mplan.add_argument("--out-dir", type=Path, default=None, help="Optional draft folder destination.")
     _add_bank_common(p_mplan)
@@ -595,7 +602,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider",
         choices=VALID_PROVIDERS,
         default=None,
-        help="LLM provider override (default: request provider or 'gemini').",
+        help=f"LLM provider override (default: request provider or {DEFAULT_PROVIDER!r}).",
     )
     p_gen.add_argument(
         "--out-dir",
@@ -605,6 +612,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gen.add_argument("--tts-cmd", default=None, help="TTS command template for bank voice verification.")
     _add_bank_common(p_gen)
+
+    # --- v2.14.1 Local Ollama model check ---
+    p_model = sub.add_parser(
+        "model",
+        help="Discover and verify your local Ollama model (Qwen auto-selection + smoke test).",
+    )
+    model_sub = p_model.add_subparsers(dest="model_command", required=True)
+    p_mchk = model_sub.add_parser(
+        "check",
+        help="Ping Ollama /api/tags, list installed models, verify the selected model, and run a generation smoke test.",
+    )
+    p_mchk.add_argument("--url", default=None, help="Optional Ollama server URL override (default: http://localhost:11434).")
+    p_mchk.add_argument("--model", default=None, help="Optional local model tag override (default: CUTFORGE_LOCAL_MODEL or highest Qwen).")
+    p_mchk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON result instead of plain text.")
 
     # --- v2.5 Local OS TTS helper ---
     p_tts = sub.add_parser(
@@ -1061,7 +1082,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "template": "longform",
                     "title": title_str,
                     "prompt": args.prompt.strip(),
-                    "provider": args.provider or "gemini",
+                    "provider": args.provider or DEFAULT_PROVIDER,
                     "target_minutes": target_mins,
                     "visual_gen": args.visual_gen or "local",
                     "voice": {"name": args.voice or "default", "speed": 100},
@@ -1107,6 +1128,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"(by {status['approved_by']} at {status['approved_at']})."
             )
             return 0
+
+        if args.command == "model":
+            if args.model_command == "check":
+                res = run_local_model_check(
+                    base_url=args.url,
+                    configured_model=args.model,
+                )
+                if args.as_json:
+                    print(json.dumps(res, indent=2))
+                else:
+                    print(format_local_model_check(res))
+                return 0 if res["ok"] else 1
+            parser.error(f"Unknown model subcommand: {args.model_command}")
+            return 2
 
         if args.command == "config":
             cc = args.config_command

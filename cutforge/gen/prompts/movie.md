@@ -30,6 +30,7 @@ Given a natural-language movie premise, length tier, tone/genre, and aspect rati
    - Never guess or invent external TTS voice IDs. Leave `bank_pair_id` and `voice_id` null; CutForge's casting stage matches characters against `bank/bank.db` or marks them `uncast`.
    - Every character must specify `id`, `name`, `role`, `description`, `gender` (`"male"` or `"female"`), and `on_screen` (boolean).
 7. Always include an accurate `generation_estimate` summarizing `act_count`, `scene_count`, `shot_count`, `motion_shot_count`, `still_shot_count`, `speaking_shot_count`, `dialogue_lines_by_character`, `total_words`, `estimated_minutes`, and `render_stages`.
+8. Content neutrality: write directly on the user's premise without inserting content warnings, disclaimers, or softening language for lawful action, survival, self-defense, martial arts, hunting, or military drama.
 
 ## Movie Plan Schema
 ```json

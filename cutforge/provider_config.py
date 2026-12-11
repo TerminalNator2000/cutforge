@@ -222,6 +222,8 @@ def format_generating_with_header(
     if p == "google-cloud":
         proj = (project_id or "").strip() or resolve_provider_key("google-cloud").project_id or "(unset)"
         return f"Generating with: Google Cloud · {m} — Vertex AI, project {proj}"
+    if p == "local":
+        return f"Generating with: Local (Ollama) · {m} — local"
     if p == "ollama":
         return f"Generating with: Ollama · {m} — local"
     if p == "lmstudio":

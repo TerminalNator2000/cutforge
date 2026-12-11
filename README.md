@@ -1,8 +1,8 @@
-# CutForge Video Studio (v2.13.1)
+# CutForge Video Studio (v2.14.2)
 
-A local, CLI-first, deterministic **prompt-to-movie + hybrid local/cloud generative AI + capture + composite + measured-geometry speaking shots + long-form studio + assembly** video studio with a SQLite-backed **Voice & Avatar Bank / Character Registry** (asset integrity verification + designated-model locks) and a local browser **CutForge Studio UI** (Capture, Prompt Studio, Preview & Export, Bank, and Settings, with opt-in Tailscale tailnet access).
+A local, CLI-first, deterministic **Live Edit + Simple Studio + prompt-to-movie + hybrid local/cloud generative AI + capture + composite + measured-geometry speaking shots + long-form studio + assembly** video studio with a SQLite-backed **Voice & Avatar Bank / Character Registry** (asset integrity verification + designated-model locks) and a Family-Standard local browser **CutForge Studio UI** (Videos, Record, Presenters & Voices, Settings, with opt-in Tailscale tailnet access).
 
-CutForge extends the deterministic v1/v1.1 assembly engine with a guarded script-generation pipeline (v2.0), a validated SQLite Character Registry (`bank/bank.db`, v2.1/v2.2), a native CLI webcam/microphone **Capture** engine (v2.3.0), a local browser **Capture Screen** with a live viewfinder and Record button (v2.3.1), 3-layer **Composite** scenes (v2.4.0), **Long-Form Prompt-to-Video & Webcam Studio** supporting 15-minute webcam-incorporated videos and multi-hour prompt-driven videos (30-minute baseline, scaling cleanly to 2+ hours, v2.5.0), an in-app **Preview Player + Export Dropdown** with direct downloads and guarded YouTube Data API v3 upload (v2.5.0), a single-source protected **14-pair Voice & Avatar Bank** with an **Add Avatar/Character** UI flow and built-in webcam capture (v2.6.0), offline **Speaking Shots** with plate-driven mouth animation and a calibrated hard-fail speaking verification check (v2.7.0), **Prompt-to-Movie** turning a single premise into a finished verified film (v2.8.0), **Project Delete/Trash/Restore, Settings → API Keys, No-Silent-Fallback Provider Enforcement, Bank-from-Clip, and Portable Bank Backups** (v2.9.0 / v2.9.1), opt-in token-gated **Tailscale Access for the Studio** (v2.10.0), **Hybrid Local-First Generative AI** supporting zero-API-key **Ollama**, **LM Studio**, and **ComfyUI** (v2.11.0), first-class **AMD Cloud & Google Cloud (Vertex AI)** providers (v2.12.0), and **Plate Screening, Bank Integrity Verification, Measured-Geometry Speaking Shots, and Designated-Model Lock** (v2.13.0 / v2.13.1).
+CutForge extends the deterministic v1/v1.1 assembly engine with a guarded script-generation pipeline (v2.0), a validated SQLite Character Registry (`bank/bank.db`, v2.1/v2.2), a native CLI webcam/microphone **Capture** engine (v2.3.0), a local browser **Capture Screen** with a live viewfinder and Record button (v2.3.1), 3-layer **Composite** scenes (v2.4.0), **Long-Form Prompt-to-Video & Webcam Studio** supporting 15-minute webcam-incorporated videos and multi-hour prompt-driven videos (30-minute baseline, scaling cleanly to 2+ hours, v2.5.0), an in-app **Preview Player + Export Dropdown** with direct downloads and guarded YouTube Data API v3 upload (v2.5.0), a single-source protected **14-pair Voice & Avatar Bank** with an **Add Avatar/Character** UI flow and built-in webcam capture (v2.6.0), offline **Speaking Shots** with plate-driven mouth animation and a calibrated hard-fail speaking verification check (v2.7.0), **Prompt-to-Movie** turning a single premise into a finished verified film (v2.8.0), **Project Delete/Trash/Restore, Settings → API Keys, No-Silent-Fallback Provider Enforcement, Bank-from-Clip, and Portable Bank Backups** (v2.9.0 / v2.9.1), opt-in token-gated **Tailscale Access for the Studio** (v2.10.0), **Hybrid Local-First Generative AI** supporting zero-API-key **Ollama**, **LM Studio**, and **ComfyUI** (v2.11.0), first-class **AMD Cloud & Google Cloud (Vertex AI)** providers (v2.12.0), **Plate Screening, Bank Integrity Verification, Measured-Geometry Speaking Shots, and Designated-Model Lock** (v2.13.0 / v2.13.1), and **Live Edit + Simple Studio** governed by the Family Standard and Content Neutrality (v2.14.0), plus **Reliable Local Ollama Qwen Discovery & `cutforge model check`** (v2.14.1), and **Home Card Delete / Undo / Recently Deleted & Same-Screen Play Overlay** (v2.14.2).
 
 ```
 cutforge movie plan "make a movie about AI-driven cyborgs taking over the world" --tier trailer
@@ -674,13 +674,92 @@ cutforge bank designations
 cutforge bank designate "Cyborg Mark" presenter-cyborg-mark --reason "Owner ruling after canonical clip review"
 ```
 
+## Live Edit (v2.14.0)
+
+Edit recorded camera takes and scenes right in the browser with instant live preview — **non-destructively**.
+
+- **Same-screen Live Take Editor** (click **Edit** on any scene, or open `/editor`):
+  - Native HTML5 video player with an interactive timeline scrubber directly underneath.
+  - **Trim:** two drag handles (mouse + touch) set In and Out points with live readouts (`In 0:03.2 · Out 0:17.8 · Length 0:14.6`), plus **Set In at Playhead** and **Set Out at Playhead** buttons.
+  - **Split:** **Split at Playhead** divides a scene into two consecutive scenes whose trimmed spans sum to the exact original span, with immediate **Undo** (*"You can undo this"*).
+  - **Speed (`50%–200%`):** slider with `%` readout and quick-set buttons (`90%`, `100%`, `110%`). Live preview uses `playbackRate`; final video applies ffmpeg `setpts` (video) and `atempo` (audio).
+  - **Volume (`0%–150%`):** slider with `%` readout. Live preview clamps to `100%`; final video applies the full `0%–150%` range via ffmpeg's `volume` filter.
+  - **Keyboard shortcuts** (displayed right under the timeline): `Space` Play/Pause · `[` Set In · `]` Set Out · `S` Split.
+- **Autosave & Non-Destructive Guarantee:**
+  - **No Save button** — every change writes immediately to `project.json` (`trim_in`, `trim_out`, `speed`, `volume`) with a quiet **`Saved ✓`** indicator; **Done** closes the editor.
+  - **Source media files are never modified.** **Reset** restores untouched defaults (`trim_in=None`, `trim_out=None`, `speed=1.0`, `volume=1.0`), and segments with default values render through the exact unchanged legacy pipeline with zero added filters.
+- **Capture-to-Edit:** finishing a recording on the **Record** screen automatically appends the new take as a scene and opens it straight in the Live Take Editor.
+
+## Simple Studio & The Family Standard (v2.14.0)
+
+The Studio web UI is simplified so anyone — with zero IT background, no docs, and no help — can open a video, adjust a clip, and make a finished video in three screens at most. *(CLI commands, flags, data models, and bank rules are completely unchanged.)*
+
+- **Simple 4-item left navigation:** **Videos** · **Record** · **Presenters & Voices** · **Settings**.
+- **Home = Video Cards (v2.14.0 / v2.14.2):** opens directly on a card grid showing a first-frame thumbnail, plain title, human-readable duration (`"about 20 seconds"`, `"1 minute 15 seconds"`), plain status (`Draft` / `Ready` / `Done`), one primary **Continue** button, a **Play** button (when a finished video file exists), and a **Delete** button on every card, with **Start a New Video** and **Record a Take** at the top.
+- **Same-Screen Play Overlay (v2.14.2):** tapping **Play** on any finished video card opens an overlay player directly on the Videos screen with standard controls and a **Done** button (zero page navigation). Playback streams via `GET /api/videos/play` with full HTTP byte-range (`206 Partial Content`) support so long videos start instantly and scrub cleanly. Drafts without a finished file show no **Play** button.
+- **Safe Delete, Inline Undo & Recently Deleted (v2.14.2):**
+  - Tapping **Delete** on any card (finished, draft with no finished file, or never opened in the editor) asks once in plain words: *"Delete this video? You can undo this."* with **Delete** and **Keep** buttons.
+  - Confirming removes the card immediately and **moves** (never vaporizes) its files into the workspace's `_trash/` **Recently Deleted** storage — persisted across Studio restarts.
+  - An **Undo** card appears right where the deleted card sat; tapping **Undo** restores the card, scenes, settings, and finished files intact.
+  - A plain **Recently Deleted** button on the Videos screen opens the deleted list, where each video offers **Put Back** (full restore) and **Delete Forever** (asks once: *"Delete forever? This can't be undone."* before permanently removing files).
+- **New Video in 3 numbered steps:** **1 Write it** → **2 Check it** → **3 Make it**. Step 2 is the mandatory approval gate in plain words (**Looks Good — Continue**) — unbypassable as always. Step 3 shows one **Make Video** button with live plain-language progress (`"Adding voices…"`, `"Building scene 3 of 8…"`, `"Finishing…"`), followed by **Play**, **Download**, and **Make another**.
+- **Pick by Picture:** **Presenters & Voices** displays photo cards with friendly names (**"Pick who's on screen"** and **"Pick the voice"** with a **Play** button to hear a sample) — internal pair keys and voice IDs never appear on screen.
+- **The Family Standard:**
+  - Zero technical jargon anywhere visible to a user (`render`, `compile`, `encode`, `segment`, `project`, `JSON`, `provider`, `model`, `token`, `preset`, `export`, `bank`, `parameter`, `configure`).
+  - Friendly plain-language error messages explaining what happened and what to tap (never raw stack traces or codes).
+  - Advanced controls (AI service selectors, keys, Local AI, Tailscale) live inside a clearly marked **Advanced** expander, collapsed by default.
+- **UI Relabel Map (UI layer only; data models & CLI unchanged):**
+  - `Project` → **Video** · `Segments` → **Scenes** · `Compile / Render` → **Make Video** · `Script Plan draft` → **Draft** · `Approve` → **Looks Good — Continue** · `Export` → **Download** · `Bank` → **Presenters & Voices**.
+- **Content Neutrality:** Script-plan validation is **structural only** (required sections, durations, casting, file integrity). CutForge never flags, warns on, softens, or inserts cautionary language into lawful instructional or documentary content — including survival training (knife/tool handling, shelter building, water purification, fire), self-defense, martial arts, hunting, or military topics. If an external cloud provider declines a prompt, CutForge surfaces that plainly as a provider limit without silently substituting a tamer script.
+
+## Your Local Model (Ollama) (v2.14.1)
+
+CutForge defaults to your **Local** Ollama model (`DEFAULT_PROVIDER = "local"`, `cutforge movie plan --provider local`) and routes both CLI and Studio through one unified Local/Ollama code path.
+
+### Discovery & Automatic Qwen Selection
+- **Discovery, never assumption:** CutForge queries Ollama directly at `http://localhost:11434/api/tags` (override with `CUTFORGE_OLLAMA_BASE_URL` or `OLLAMA_HOST`) and works strictly from the models actually installed. It never guesses or hardcodes an uninstalled model tag.
+- **Model selection order:**
+  1. **Configured tag (`local_model`):** Pin a specific installed tag via the environment variable `CUTFORGE_LOCAL_MODEL` (highest precedence) or under **Settings → Advanced → Local AI Helpers** in Studio.
+  2. **Highest installed Qwen model:** When unconfigured, CutForge ranks installed Qwen tags by version and parameter size (e.g., `qwen3.5:9b` > `qwen3:32b` > `qwen2.5-coder:14b` > `qwen2.5:7b`) and selects the highest Qwen automatically.
+  3. **First installed model:** If no Qwen model is installed, CutForge selects the first installed model and stamps the draft with that exact model tag.
+  4. **Empty installation:** If no models are installed (`found: none`), CutForge stops with a plain error rather than guessing.
+- **Structured JSON drafting:** Plan drafting posts to Ollama's `POST /api/chat` with `format: "json"`, validates the returned Script Plan through the standard validator, enforces the mandatory approval gate unchanged, and stamps every draft (`generation-report.json` and `script.md`) with the exact provider and model tag used.
+- **Studio Step 1:** In the New Video flow, Step 1 displays the active local model in plain words (e.g., *"Using your computer's Qwen helper"*), keeping raw model tags tucked under **Advanced**. If Ollama is down or the configured tag is missing, Step 1 tells you plainly before drafting begins.
+
+### Verifying Your Setup: `cutforge model check`
+
+Run this command anytime to verify Ollama end-to-end:
+
+```bash
+cutforge model check
+```
+
+Optional overrides:
+
+```bash
+# Pin a specific installed Ollama tag for all CLI & Studio runs
+CUTFORGE_LOCAL_MODEL=qwen3.5:9b cutforge model check
+
+# Or test a custom Ollama host / tag once
+cutforge model check --url http://localhost:11434 --model qwen2.5:14b
+```
+
+`cutforge model check` runs four explicit checks and prints `PASS` or `FAIL` for each:
+1. **Ollama server reachable** — pings `GET /api/tags`.
+2. **Installed models** — lists every model tag currently installed on the server.
+3. **Selected model present** — confirms your pinned tag (or highest installed Qwen) exists on the server.
+4. **Generation smoke test** — sends a minimal structured JSON prompt to `POST /api/chat` and confirms the reply parses as valid JSON.
+
+### No Silent Fallback Rule
+If Ollama is unreachable, has no models installed, the pinned `CUTFORGE_LOCAL_MODEL` tag is missing, or generation fails, CutForge **fails loudly** naming the exact cause and the list of models actually installed on Ollama. It **never** silently falls back to a cloud provider or to the `mock` provider on its own.
+
 ## Running Acceptance Tests
 
 ```bash
 python3 tests/run_all.py
 ```
 
-Runs all 118 acceptance tests completely offline (synthetic media + mock provider + local stub HTTP servers + throwaway SQLite DBs):
+Runs all 152 acceptance tests completely offline (synthetic media + mock provider + local stub HTTP servers + throwaway SQLite DBs) under `python3` with no `python` shim required on `PATH`:
 - **Tests 1–6 (`tests/test_acceptance.py`, unmodified):** v1 core suite (240.84s Zelle rebuild, 60s splice, mid-render kill/restart, no-hand-duration, multi-error check, audio treatment/TTS/probe/`--only`/`--crossfade`/frames/fonts).
 - **Tests 7–12 (`tests/test_v1_1_acceptance.py`, unmodified):** v1.1 Anti-Loop suite (`caption_text`, visual treatments + cache, shipped Zelle example, cut-map phrase timings, loop-guard Detectors A & B, vertical DI reel).
 - **Tests 13–19 (`tests/test_v2_0_acceptance.py`, unmodified):** v2.0 Generative Studio suite (training end-to-end + `chapters.txt`, BTM 5-chapter + severity + anti-loop + zero loop-guard warnings, approval gate enforcement, provider contract tests against local stub HTTP server + single repair retry, gender/voice guard, secrets hygiene).
@@ -700,3 +779,6 @@ Runs all 118 acceptance tests completely offline (synthetic media + mock provide
 - **Tests 99–105 (`tests/test_v2_11_local_ai.py`):** v2.11.0 Hybrid Local-First Generative AI suite (local AI config persistence + routing modes + live probes against stub Ollama/LM Studio/ComfyUI + honest offline state, `OllamaProvider` end-to-end draft generation + stamping + offline refusal, `LMStudioProvider` Prompt-to-Movie `plan_movie` + offline refusal, `generate_comfyui_image` canvas-fitted PNG + SHA-256 caching + custom workflow placeholder substitution, `generate_comfyui_video` character-ref `/upload/image` + `compile_movie(..., motion_backend="comfyui")` + honest still-fallback disclosure, Gemini visual-plate Settings key resolution, and Studio UI `/api/settings/local-ai*` + `/api/studio/config` hybrid local-first selection + UI scope audit + CLI `config local-check` parity).
 - **v2.12.0 Cloud Providers suite (`tests/test_v2_12_cloud_providers.py`, 6 tests):** `test_amd_provider_config` (Base URL/Model/optional API Key save & load, masking, `/v1/models` probe, canary isolation), `test_gcp_provider_config` (Vertex AI Project ID/Location/Model/API Key separate from Gemini AI Studio, plain-language success/401/404 probe, canary isolation), `test_amd_generation` (stub OpenAI-compatible `/v1/chat/completions`, `amd-cloud` + model + truth header stamping, zero key leak), `test_gcp_generation` (stub Vertex AI endpoint URL targeting project/location/model, `google-cloud` + model + truth header stamping, zero key leak), `test_cloud_no_silent_substitution` (selected-but-unconfigured/unreachable refuses and invokes zero other providers), and `test_local_still_default` (fresh config defaults to Local even when cloud providers are configured).
 - **v2.13.0 Quality Gates suite (`tests/test_v2_13_quality_gates.py`, 10 tests):** `test_plate_screening_tuft_fails` (sub-lip beard tuft calibration fixture fails `cutforge check` with coordinates & evidence crop), `test_plate_screening_hinge_fails` (slotted jaw hinge calibration fixture fails `cutforge check`), `test_plate_screening_banked_pass` (known-good flesh, cyborg, and open-mouth plates pass screening with marked full-face crops on disk), `test_speaking_evidence_peak_crops` (rendered speaking check emits plate screen + peak jaw-drop + closed-mouth full-face crops), `test_bank_integrity_missing_file` (missing & 0-byte referenced assets fail `bank check` loudly as `INCOMPLETE` in the per-pair integrity table), `test_bank_integrity_all_present` (all referenced assets present passes with complete integrity table), `test_speaking_geometry_measured` (plate-measured geometry refined off loose seed box and recorded in JSON/TXT build reports), `test_no_painted_cavity_on_open_mouth` (open-mouth plate builds warp-only and refuses painted cavity with named error), `test_warp_falloff_above_jaw` (numerical and pixel-exact `0.0` displacement in measured jaw-hardware zone at full jaw drop), and `test_model_lock_refuses_substitute` (`Cyborg Mark` locked to `presenter-cyborg-mark` in canonical seed, substitute refused naming character/designated/attempted, designated pair builds clean, explicit `bank designate` updates lock).
+- **v2.14.0 Live Edit, Simple Studio & Content Neutrality suites (`tests/test_v2_14_live_edit.py`, `tests/test_v2_14_simple_studio.py`, `tests/test_v2_14_content_neutrality.py`, 17 tests):** `test_trim_fields_roundtrip`, `test_split_at_playhead`, `test_speed_render_uses_setpts_atempo`, `test_volume_render_uses_volume_filter`, `test_default_segment_render_unchanged`, `test_editor_route_serves_panel`, `test_reset_restores_defaults`, `test_home_serves_project_cards`, `test_nav_plain_labels`, `test_no_banned_words_in_ui`, `test_new_video_step_bar`, `test_approval_gate_still_required`, `test_advanced_collapsed_by_default`, `test_presenter_picker_uses_pictures`, `test_editor_autosaves`, `test_survival_script_plan_validates`, and `test_no_content_flags`.
+- **v2.14.1 Reliable Local Ollama Qwen suite (`tests/test_v2_15_local_model.py`, 8 tests):** `test_tags_discovery_lists_installed_models`, `test_qwen_selection_prefers_configured_tag`, `test_qwen_selection_picks_highest_qwen_when_unconfigured`, `test_model_check_passes_with_stub_server`, `test_model_check_fails_plainly_when_server_down`, `test_no_silent_fallback_when_model_missing`, `test_draft_stamped_with_provider_and_model_tag`, and `test_default_provider_is_local`.
+- **v2.14.2 Home Card Actions suite (`tests/test_v2_14_2_card_actions.py`, 9 tests):** `test_delete_removes_card_from_home`, `test_delete_moves_files_to_recently_deleted`, `test_undo_restores_video_intact`, `test_delete_forever_removes_files`, `test_delete_draft_without_finished_file`, `test_play_button_present_when_finished_file_exists`, `test_play_button_absent_for_draft`, `test_play_route_streams_video`, and `test_no_banned_words_on_card_actions`.

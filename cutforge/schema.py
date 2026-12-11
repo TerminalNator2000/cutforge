@@ -52,6 +52,10 @@ MIN_ZOOM_RATE = 0.0
 MAX_ZOOM_RATE = 0.5
 MIN_VISUAL_SPEED = 0.25
 MAX_VISUAL_SPEED = 4.0
+MIN_LIVE_EDIT_SPEED = 0.5
+MAX_LIVE_EDIT_SPEED = 2.0
+MIN_LIVE_EDIT_VOLUME = 0.0
+MAX_LIVE_EDIT_VOLUME = 1.5
 DEFAULT_LOOP_GUARD_WINDOW = 20.0
 DEFAULT_LOOP_GUARD_MAX_UNIQUE = 9.0
 
@@ -283,6 +287,30 @@ class SegmentSpec:
     still_fallback: bool = False
     scene_id: str | None = None
     shot_kind: str | None = None
+    trim_in: float | None = None
+    trim_out: float | None = None
+    speed: float = 1.0
+    volume: float = 1.0
+
+    @property
+    def has_live_edit_overrides(self) -> bool:
+        """True only when non-default Live Edit fields (trim/speed/volume) are active."""
+        return (
+            (self.trim_in is not None and self.trim_in > 0.0)
+            or self.trim_out is not None
+            or abs(self.speed - 1.0) >= 1e-6
+            or abs(self.volume - 1.0) >= 1e-6
+        )
+
+    def live_edit_cache_dict(self) -> dict[str, Any] | None:
+        if not self.has_live_edit_overrides:
+            return None
+        return {
+            "trim_in": round(float(self.trim_in), 6) if self.trim_in is not None else None,
+            "trim_out": round(float(self.trim_out), 6) if self.trim_out is not None else None,
+            "speed": round(float(self.speed), 6),
+            "volume": round(float(self.volume), 6),
+        }
 
     def resolve_narration_audio(self, base_dir: Path) -> Path | None:
         if not self.narration_audio:
@@ -1576,6 +1604,59 @@ def load_project(
         scene_id_val = str(seg_raw["scene_id"]).strip() if isinstance(seg_raw.get("scene_id"), str) and seg_raw["scene_id"].strip() else None
         shot_kind_val = str(seg_raw["shot_kind"]).strip() if isinstance(seg_raw.get("shot_kind"), str) and seg_raw["shot_kind"].strip() else None
 
+        # Non-destructive Live Edit fields (v2.14): trim_in, trim_out, speed, volume
+        trim_in_val: float | None = None
+        if "trim_in" in seg_raw and seg_raw["trim_in"] is not None:
+            raw_ti = seg_raw["trim_in"]
+            if not _is_number(raw_ti) or float(raw_ti) < 0.0:
+                issues.append(ValidationIssue("error", f"{loc}.trim_in", "'trim_in' must be a number >= 0."))
+            else:
+                trim_in_val = round(float(raw_ti), 4)
+
+        trim_out_val: float | None = None
+        if "trim_out" in seg_raw and seg_raw["trim_out"] is not None:
+            raw_to = seg_raw["trim_out"]
+            if not _is_number(raw_to) or float(raw_to) <= 0.0:
+                issues.append(ValidationIssue("error", f"{loc}.trim_out", "'trim_out' must be a number > 0."))
+            else:
+                trim_out_val = round(float(raw_to), 4)
+        if trim_in_val is not None and trim_out_val is not None and trim_out_val <= trim_in_val:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    f"{loc}.trim_out",
+                    f"'trim_out' ({trim_out_val}s) must be greater than 'trim_in' ({trim_in_val}s).",
+                )
+            )
+
+        seg_speed_val = 1.0
+        if "speed" in seg_raw and seg_raw["speed"] is not None:
+            raw_spd = seg_raw["speed"]
+            if not _is_number(raw_spd) or not (MIN_LIVE_EDIT_SPEED <= float(raw_spd) <= MAX_LIVE_EDIT_SPEED):
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.speed",
+                        f"'speed' must be between {MIN_LIVE_EDIT_SPEED} and {MAX_LIVE_EDIT_SPEED} (50%–200%).",
+                    )
+                )
+            else:
+                seg_speed_val = round(float(raw_spd), 4)
+
+        seg_volume_val = 1.0
+        if "volume" in seg_raw and seg_raw["volume"] is not None:
+            raw_vol = seg_raw["volume"]
+            if not _is_number(raw_vol) or not (MIN_LIVE_EDIT_VOLUME <= float(raw_vol) <= MAX_LIVE_EDIT_VOLUME):
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.volume",
+                        f"'volume' must be between {MIN_LIVE_EDIT_VOLUME} and {MAX_LIVE_EDIT_VOLUME} (0%–150%).",
+                    )
+                )
+            else:
+                seg_volume_val = round(float(raw_vol), 4)
+
         parsed_segments.append(
             SegmentSpec(
                 id=seg_id,
@@ -1607,6 +1688,10 @@ def load_project(
                 still_fallback=still_fallback_val,
                 scene_id=scene_id_val,
                 shot_kind=shot_kind_val,
+                trim_in=trim_in_val,
+                trim_out=trim_out_val,
+                speed=seg_speed_val,
+                volume=seg_volume_val,
             )
         )
 
