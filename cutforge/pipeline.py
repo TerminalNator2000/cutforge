@@ -19,7 +19,7 @@ from .bank import (
     get_character,
     resolve_bank_db_path,
 )
-from .cache import compute_segment_cache_key, sha256_file, sha256_json
+from .cache import compute_segment_cache_key, sha256_file, sha256_json, zoom_ramp_cache_dict
 from .captions import CaptionSegmentInput, write_srt_with_counts
 from .capture import load_capture_provenance
 from .cards import FontNotFoundError, ResolvedFonts, render_card_png, resolve_fonts
@@ -978,6 +978,17 @@ def check_project(
                             fps=project.fps,
                             visual_start=seg.visual.start,
                             visual_treatment=seg.visual_treatment,
+                            duration=seg_dur,
+                            zoom_ramp=(
+                                zoom_ramp_cache_dict(
+                                    seg.visual_treatment,
+                                    visual_mode=seg.visual.mode,
+                                    duration=seg_dur,
+                                    fps=project.fps,
+                                )
+                                if seg_dur is not None
+                                else None
+                            ),
                             composite=comp_cache_payload_chk,
                             speaking=spk_cache_payload,
                             tool_version=__version__,
@@ -1347,6 +1358,13 @@ def plan_project(
             fps=project.fps,
             visual_start=seg.visual.start,
             visual_treatment=seg.visual_treatment,
+            duration=dur,
+            zoom_ramp=zoom_ramp_cache_dict(
+                seg.visual_treatment,
+                visual_mode=seg.visual.mode,
+                duration=dur,
+                fps=project.fps,
+            ),
             composite=composite_cache_payload,
             speaking=speaking_cache_payload,
             live_edit=seg.live_edit_cache_dict(),
