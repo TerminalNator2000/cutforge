@@ -68,6 +68,79 @@ class PaintedCavityError(VerificationError):
     """Raised when a synthetic painted oral cavity is requested on an already-open mouth plate."""
 
 
+# v2.16 (WS1): a caller-supplied lip line may disagree with the plate measurement by at
+# most this many plate pixels before the registration is refused outright. The CERN
+# (2026-12-12, ~8.5px at render height) and Shy Faux debut (2026-12-13, ~14.5px) defects
+# were both supplied registrations rendered without ever being checked against the plate.
+REGISTRATION_TOLERANCE_PX = 2.0
+
+
+class RegistrationMismatch(VerificationError):
+    """Raised when caller-supplied registration disagrees with plate-measured geometry (v2.16 WS1).
+
+    Carries both values so the build report can record exactly what was supplied vs what
+    the plate measured. Rendering NEVER proceeds on the supplied value.
+    """
+
+    def __init__(
+        self,
+        *,
+        supplied_lip_line_y_px: float,
+        measured_lip_line_y_px: float,
+        tolerance_px: float,
+        plate_size: tuple[int, int],
+        detail: str = "",
+    ) -> None:
+        self.supplied_lip_line_y_px = float(supplied_lip_line_y_px)
+        self.measured_lip_line_y_px = float(measured_lip_line_y_px)
+        self.tolerance_px = float(tolerance_px)
+        self.plate_size = (int(plate_size[0]), int(plate_size[1]))
+        delta = abs(self.supplied_lip_line_y_px - self.measured_lip_line_y_px)
+        msg = (
+            f"RegistrationMismatch: caller-supplied lip line y={self.supplied_lip_line_y_px:.2f}px "
+            f"disagrees with plate-measured lip line y={self.measured_lip_line_y_px:.2f}px "
+            f"by {delta:.2f}px (tolerance {self.tolerance_px:.2f}px) on a "
+            f"{self.plate_size[0]}x{self.plate_size[1]} plate. Refusing to render on the "
+            f"supplied registration; the plate measurement is the only registration."
+        )
+        if detail:
+            msg += f" {detail}"
+        super().__init__(msg)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error": "RegistrationMismatch",
+            "supplied_lip_line_y_px": round(self.supplied_lip_line_y_px, 3),
+            "measured_lip_line_y_px": round(self.measured_lip_line_y_px, 3),
+            "tolerance_px": round(self.tolerance_px, 3),
+            "plate_size": [int(self.plate_size[0]), int(self.plate_size[1])],
+        }
+
+
+@dataclass(frozen=True)
+class RegistrationResolution:
+    """Outcome of resolving a speaking registration against the plate (v2.16 WS1)."""
+
+    geometry: MeasuredSpeakingGeometry
+    supplied_lip_line_y: float | None  # relative [0, 1), as supplied (None = not supplied)
+    supplied_lip_line_y_px: float | None
+    measured_lip_line_y_px: float
+    tolerance_px: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "supplied_lip_line_y": (
+                round(float(self.supplied_lip_line_y), 6) if self.supplied_lip_line_y is not None else None
+            ),
+            "supplied_lip_line_y_px": (
+                round(float(self.supplied_lip_line_y_px), 3) if self.supplied_lip_line_y_px is not None else None
+            ),
+            "measured_lip_line_y_px": round(float(self.measured_lip_line_y_px), 3),
+            "tolerance_px": round(float(self.tolerance_px), 3),
+            "checked": self.supplied_lip_line_y_px is not None,
+        }
+
+
 @dataclass(frozen=True)
 class AudioEnvelope:
     duration: float
@@ -148,6 +221,35 @@ class PlateScreeningResult:
             "geometry": self.geometry.to_dict(),
             "flagged_regions": [r.to_dict() for r in self.flagged_regions],
             "evidence_path": self.evidence_path,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class DarkeningProfileResult:
+    """Positional darkening check outcome (v2.16 WS3).
+
+    The aggregate per-row darkening profile across speech-peak frames must peak INSIDE
+    the band around the plate-measured lip seam. This is the independent positional
+    measurement the Shy Faux debut gate lacked (2026-12-13): it is computed from the
+    rendered frames against the MEASURED seam, so a build registered on a wrong line
+    fails here even if its own paperwork says otherwise.
+    """
+
+    passed: bool
+    argmax_y_px: float | None
+    band_lo_px: float
+    band_hi_px: float
+    peak_timestamps: tuple[float, ...]
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": bool(self.passed),
+            "argmax_y_px": (round(float(self.argmax_y_px), 2) if self.argmax_y_px is not None else None),
+            "band_lo_px": round(float(self.band_lo_px), 2),
+            "band_hi_px": round(float(self.band_hi_px), 2),
+            "peak_timestamps": [round(float(t), 3) for t in self.peak_timestamps],
             "reason": self.reason,
         }
 
@@ -711,6 +813,67 @@ def measure_plate_geometry(
     )
 
 
+def resolve_speaking_registration(
+    plate_rgb: Image.Image,
+    seed_mouth_box: tuple[float, float, float, float],
+    *,
+    supplied_lip_line_y: float | None = None,
+    supplied_mouth_box: tuple[float, float, float, float] | None = None,
+    tolerance_px: float = REGISTRATION_TOLERANCE_PX,
+) -> RegistrationResolution:
+    """Resolve a speaking registration against the plate itself (v2.16 WS1).
+
+    The plate measurement (`measure_plate_geometry`) is the ONLY registration that may
+    render. Caller-supplied values are claims to be checked, never coordinates to be
+    trusted:
+
+    - `supplied_lip_line_y` (relative [0, 1)): the measured lip line must agree within
+      `tolerance_px` plate pixels, else `RegistrationMismatch` is raised carrying both
+      values.
+    - `supplied_mouth_box` (relative x, y, w, h): the measured lip line must fall inside
+      the supplied box's vertical span (expanded by `tolerance_px`); a box that does not
+      even contain the measured seam is a registration on a different feature and raises
+      `RegistrationMismatch` as well.
+    """
+    geom = measure_plate_geometry(plate_rgb, seed_mouth_box)
+    W, H = geom.plate_size
+    measured_px = geom.lip_line_y * float(H)
+
+    supplied_px: float | None = None
+    if supplied_lip_line_y is not None:
+        supplied_px = float(supplied_lip_line_y) * float(H)
+        if abs(supplied_px - measured_px) > float(tolerance_px):
+            raise RegistrationMismatch(
+                supplied_lip_line_y_px=supplied_px,
+                measured_lip_line_y_px=measured_px,
+                tolerance_px=float(tolerance_px),
+                plate_size=(W, H),
+            )
+    if supplied_mouth_box is not None:
+        _bx, by, _bw, bh = (float(v) for v in supplied_mouth_box)
+        box_top_px = by * float(H)
+        box_bot_px = (by + bh) * float(H)
+        if measured_px < box_top_px - float(tolerance_px) or measured_px > box_bot_px + float(tolerance_px):
+            raise RegistrationMismatch(
+                supplied_lip_line_y_px=(box_top_px + box_bot_px) / 2.0,
+                measured_lip_line_y_px=measured_px,
+                tolerance_px=float(tolerance_px),
+                plate_size=(W, H),
+                detail=(
+                    f"Supplied mouth box vertical span [{box_top_px:.2f}px, {box_bot_px:.2f}px] "
+                    f"does not contain the measured lip line."
+                ),
+            )
+
+    return RegistrationResolution(
+        geometry=geom,
+        supplied_lip_line_y=(float(supplied_lip_line_y) if supplied_lip_line_y is not None else None),
+        supplied_lip_line_y_px=supplied_px,
+        measured_lip_line_y_px=measured_px,
+        tolerance_px=float(tolerance_px),
+    )
+
+
 def _full_face_crop_box(
     mouth_box: tuple[float, float, float, float],
     width: int,
@@ -1112,6 +1275,7 @@ def render_speaking_plate_video(
     duration: float | None = None,
     painted_cavity: bool | None = None,
     geometry_out: dict[str, Any] | None = None,
+    supplied_lip_line_y: float | None = None,
 ) -> tuple[Path, MediaInfo]:
     """Render an offline measured-geometry speaking H.264 video (video-only, matched to narration).
 
@@ -1120,6 +1284,10 @@ def render_speaking_plate_video(
     - Refuses `painted_cavity=True` on an already-open mouth plate (`PaintedCavityError`).
     - Numerically verifies zero warp displacement in the jaw-hardware zone at full jaw drop.
     - If `geometry_out` dict is provided, populates it with `geom.to_dict()` for the build record.
+    - v2.16 WS1: when `supplied_lip_line_y` (relative [0, 1)) is provided, it is CHECKED
+      against the plate measurement via `resolve_speaking_registration`; a disagreement
+      beyond tolerance raises `RegistrationMismatch` and nothing renders on the supplied
+      value. The measurement always wins.
     """
     env = extract_audio_envelope(audio_path, fps=fps, duration_override=duration)
     dur = env.duration
@@ -1127,7 +1295,14 @@ def render_speaking_plate_video(
         raise VerificationError(f"Cannot render speaking plate: non-positive audio duration ({dur}).")
 
     base_rgb = _load_plate_image(plate_path, width, height)
-    geom = measure_plate_geometry(base_rgb, mouth_box)
+    registration: RegistrationResolution | None = None
+    if supplied_lip_line_y is not None:
+        registration = resolve_speaking_registration(
+            base_rgb, mouth_box, supplied_lip_line_y=supplied_lip_line_y
+        )
+        geom = registration.geometry
+    else:
+        geom = measure_plate_geometry(base_rgb, mouth_box)
     verify_warp_falloff_zero_in_hardware_zone(geom)
 
     if geom.mouth_is_open:
@@ -1145,6 +1320,8 @@ def render_speaking_plate_video(
         geometry_out.clear()
         geometry_out.update(geom.to_dict())
         geometry_out["painted_cavity_used"] = allow_cavity
+        if registration is not None:
+            geometry_out["registration"] = registration.to_dict()
 
     # Pre-render the discrete quantized mouth openness frames once in memory (fast & deterministic)
     level_bytes: list[bytes] = []
@@ -1455,4 +1632,156 @@ def verify_speaking_motion(
         evidence_paths=tuple(evidence_saved),
         peak_timestamps=peak_ts,
         closed_timestamp=closed_ts,
+    )
+
+
+def measured_geometry_from_dict(data: dict[str, Any]) -> MeasuredSpeakingGeometry:
+    """Reconstruct a `MeasuredSpeakingGeometry` from its `to_dict()` build-report form."""
+    return MeasuredSpeakingGeometry(
+        seed_box=tuple(float(v) for v in data["seed_mouth_box"]),  # type: ignore[arg-type]
+        measured_mouth_box=tuple(float(v) for v in data["measured_mouth_box"]),  # type: ignore[arg-type]
+        lip_line_y=float(data["lip_line_y"]),
+        lower_lip_y=float(data["lower_lip_y"]),
+        jaw_pivot_y=float(data["jaw_pivot_y"]),
+        jaw_hardware_zone_top_y=float(data["jaw_hardware_zone_top_y"]),
+        mouth_is_open=bool(data["mouth_is_open"]),
+        open_interior_score=float(data["open_interior_score"]),
+        animation_mode=str(data["animation_mode"]),
+        hardware_zone_max_displacement_px=float(data["hardware_zone_max_displacement_px"]),
+        plate_size=(int(data["plate_size"][0]), int(data["plate_size"][1])),
+        measurement_method=str(data.get("measurement_method", "plate_contrast_edge_v1")),
+    )
+
+
+def verify_darkening_profile(
+    media_path: Path,
+    audio_path: Path,
+    geometry: MeasuredSpeakingGeometry,
+    *,
+    duration: float | None = None,
+    band_margin_frac: float = 0.35,
+) -> DarkeningProfileResult:
+    """Verify that speech-peak darkening lands ON the measured lip seam (v2.16 WS3).
+
+    Extracts frames at the audio envelope's peak jaw-drop timestamps, builds the
+    aggregate per-row mean-luma profile over the central 60% of the measured mouth box
+    columns, and finds the darkest row (argmax of darkening). The check passes iff that
+    row lies inside the seam band
+    `[lip_line_y - margin, lower_lip_y + margin]` (margin = `band_margin_frac` of the
+    measured mouth height, in pixels) — i.e. the animation darkens where the plate's
+    mouth actually is, not above or below it. The geometry is the plate MEASUREMENT;
+    nothing about the render's own assumptions is consulted.
+    """
+    resolved_media = media_path.resolve()
+    info = probe_media(resolved_media)
+    if info.is_image or not info.has_video:
+        return DarkeningProfileResult(
+            passed=False,
+            argmax_y_px=None,
+            band_lo_px=0.0,
+            band_hi_px=0.0,
+            peak_timestamps=(),
+            reason=f"Source '{resolved_media.name}' is a static image; no darkening profile exists.",
+        )
+    W = int(info.width or geometry.plate_size[0])
+    H = int(info.height or geometry.plate_size[1])
+    # Geometry is measured in plate coordinates; the render shares the plate frame for
+    # non-composite segments, so scale relative rows by the render height.
+    lip_px = geometry.lip_line_y * H
+    lower_px = geometry.lower_lip_y * H
+    mouth_h_px = max(4.0, geometry.measured_mouth_box[3] * H)
+    margin_px = band_margin_frac * mouth_h_px
+    band_lo = lip_px - margin_px
+    band_hi = lower_px + margin_px
+
+    env = extract_audio_envelope(
+        audio_path, fps=int(round(info.fps or 30)), duration_override=duration
+    )
+    peak_ts, _closed_ts = pick_peak_and_closed_timestamps(env, num_peaks=3)
+    if not peak_ts:
+        return DarkeningProfileResult(
+            passed=False,
+            argmax_y_px=None,
+            band_lo_px=band_lo,
+            band_hi_px=band_hi,
+            peak_timestamps=(),
+            reason="No speech-peak timestamps could be derived from the narration envelope.",
+        )
+
+    mx, my, mw, mh = _relative_to_pixel_box(geometry.measured_mouth_box, W, H)
+    cx0 = mx + int(round(mw * 0.20))
+    cx1 = max(cx0 + 2, mx + int(round(mw * 0.80)))
+    row_lo = max(0, my - int(round(mh * 0.6)))
+    row_hi = min(H - 1, my + mh + int(round(mh * 1.2)))
+
+    profile: dict[int, float] = {}
+    frames_used = 0
+    with tempfile.TemporaryDirectory(prefix="cutforge_darkprof_") as td:
+        td_path = Path(td)
+        for idx, ts in enumerate(peak_ts):
+            frame_png = td_path / f"peak_{idx:02d}.png"
+            try:
+                run_ffmpeg(
+                    [
+                        "-ss",
+                        f"{ts:.3f}",
+                        "-i",
+                        str(resolved_media),
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "image2",
+                        str(frame_png),
+                    ],
+                    description=f"sample darkening-profile frame at {ts:.2f}s ({resolved_media.name})",
+                )
+            except FFmpegError:
+                continue
+            if not frame_png.is_file() or frame_png.stat().st_size == 0:
+                continue
+            with Image.open(frame_png) as im:
+                gray = im.convert("L")
+                if gray.size != (W, H):
+                    gray = gray.resize((W, H))
+                pix = gray.tobytes()
+            for y in range(row_lo, row_hi + 1):
+                base = y * W
+                total = 0
+                for x in range(cx0, cx1):
+                    total += pix[base + x]
+                mean_luma = total / float(cx1 - cx0)
+                profile[y] = profile.get(y, 0.0) + (255.0 - mean_luma)
+            frames_used += 1
+
+    if frames_used == 0 or not profile:
+        return DarkeningProfileResult(
+            passed=False,
+            argmax_y_px=None,
+            band_lo_px=band_lo,
+            band_hi_px=band_hi,
+            peak_timestamps=tuple(float(t) for t in peak_ts),
+            reason=f"Could not extract any speech-peak frames from '{resolved_media.name}'.",
+        )
+
+    argmax_y = float(max(profile, key=lambda y: profile[y]))
+    passed = band_lo <= argmax_y <= band_hi
+    if passed:
+        reason = (
+            f"Darkening argmax at y={argmax_y:.1f}px sits inside the measured seam band "
+            f"[{band_lo:.1f}px, {band_hi:.1f}px] (lip line {lip_px:.1f}px) across "
+            f"{frames_used} peak frame(s)."
+        )
+    else:
+        reason = (
+            f"Darkening argmax at y={argmax_y:.1f}px is OUTSIDE the measured seam band "
+            f"[{band_lo:.1f}px, {band_hi:.1f}px] (lip line {lip_px:.1f}px): the animation "
+            f"darkens somewhere other than the plate's measured mouth."
+        )
+    return DarkeningProfileResult(
+        passed=passed,
+        argmax_y_px=argmax_y,
+        band_lo_px=band_lo,
+        band_hi_px=band_hi,
+        peak_timestamps=tuple(float(t) for t in peak_ts),
+        reason=reason,
     )

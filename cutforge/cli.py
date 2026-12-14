@@ -26,6 +26,7 @@ from .bank import (
     resolve_bank_db_path,
     retire_character,
     set_character_mouth_box,
+    set_character_performance_profile,
     set_character_voice,
     validate_registry_json,
 )
@@ -191,6 +192,15 @@ def _build_bank_subparser(sub: Any) -> None:
     p_set_mb.add_argument("char_id", help="Character id.")
     p_set_mb.add_argument("mouth_box", help="Relative mouth box 'x,y,w,h' (e.g. 0.40,0.58,0.20,0.10).")
     _add_bank_common(p_set_mb)
+
+    # bank set-performance-profile (v2.16 WS2)
+    p_set_pp = bank_sub.add_parser(
+        "set-performance-profile",
+        help="Set the presenter performance profile (full | printed-mask | covered-mouth; 'none' clears).",
+    )
+    p_set_pp.add_argument("char_id", help="Character id.")
+    p_set_pp.add_argument("profile", help="Profile name, or 'none' to clear.")
+    _add_bank_common(p_set_pp)
 
     # bank list
     p_list = bank_sub.add_parser("list", help="List registered characters from bank/bank.db.")
@@ -685,6 +695,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_build = sub.add_parser("build", help="Probe, render cached segments, assemble master, web encode, and captions.")
     p_build.add_argument("project", type=Path, help="Path to episode project JSON file.")
     p_build.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume a staged build (v2.16 WS5): with a fingerprint-matching manifest, gate-verified segments keep their verification instead of re-running gates.",
+    )
+    p_build.add_argument(
         "--only",
         default=None,
         help="Comma-separated list of segment IDs to render into cache (skips final assembly).",
@@ -703,7 +718,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_bank_common(p_probe)
 
     p_check = sub.add_parser("check", help="Validate schema, card windows, file existence, themes, fonts, and speaking shots.")
-    p_check.add_argument("project", type=Path, help="Path to episode project JSON file.")
+    p_check.add_argument("project", type=Path, nargs="?", default=None, help="Path to episode project JSON file (not needed with --golden).")
+    p_check.add_argument(
+        "--golden",
+        action="store_true",
+        help="Run the v2.16 golden regression corpus (five real failure cases) instead of a project check; exit nonzero on any failure.",
+    )
     _add_common_overrides(p_check)
     _add_bank_common(p_check)
 
@@ -829,6 +849,18 @@ def _handle_bank_command(args: argparse.Namespace) -> int:
         mb = rec.mouth_box
         mb_str = ",".join(f"{v:g}" for v in mb) if mb else "(none)"
         print(f"MOUTH BOX UPDATED: {rec.id} ({rec.name}) -> {mb_str}")
+        return 0
+
+    if cmd == "set-performance-profile":
+        raw_profile = str(args.profile).strip()
+        rec = set_character_performance_profile(
+            args.char_id,
+            None if raw_profile.lower() in ("none", "null", "clear", "") else raw_profile,
+            db_path=args.db_path,
+        )
+        print(
+            f"PERFORMANCE PROFILE UPDATED: {rec.id} ({rec.name}) -> {rec.performance_profile or '(none)'}"
+        )
         return 0
 
     if cmd == "list":
@@ -1359,6 +1391,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "check":
+            if getattr(args, "golden", False):
+                from .golden import run_golden_corpus
+
+                golden_report = run_golden_corpus()
+                for case in golden_report["cases"]:
+                    status = "PASS" if case["passed"] else "FAIL"
+                    print(f"[GOLDEN {status}] {case['case']}: {case['details']}")
+                if golden_report["passed"]:
+                    print("GOLDEN OK: all five regression cases pass.")
+                    return 0
+                print("GOLDEN FAILED: a golden regression case failed — this build is not shippable.", file=sys.stderr)
+                return 1
+            if args.project is None:
+                print("check requires a project path (or --golden).", file=sys.stderr)
+                return 2
             result = check_project(
                 args.project,
                 tts_cmd_override=args.tts_cmd,
@@ -1414,6 +1461,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gap_override=args.gap,
                 crossfade_override=True if args.crossfade else None,
                 db_path=args.db_path,
+                resume=getattr(args, "resume", False),
             )
             return 0
 

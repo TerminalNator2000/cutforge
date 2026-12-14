@@ -26,6 +26,9 @@ class SegmentReportEntry:
     capture_provenance: dict[str, Any] | None = None
     composite: dict[str, Any] | None = None
     speaking_geometry: dict[str, Any] | None = None
+    # v2.16 WS3: blocking presenter-gate outcome for this segment's render
+    # ({"passed", "attempts": [...], "final": {...}}); None for ungated segments.
+    presenter_gate: dict[str, Any] | None = None
 
 
 @dataclass
@@ -61,6 +64,8 @@ class BuildReport:
                 seg.pop("composite", None)
             if seg.get("speaking_geometry") is None:
                 seg.pop("speaking_geometry", None)
+            if seg.get("presenter_gate") is None:
+                seg.pop("presenter_gate", None)
         if data.get("movie_report") is None:
             data.pop("movie_report", None)
         if data.get("generation") is None:
@@ -159,6 +164,22 @@ def format_human_report(report: BuildReport) -> str:
                 f"mouth_box={sg.get('measured_mouth_box')} | lip_line_y={sg.get('lip_line_y')} | "
                 f"jaw_pivot_y={sg.get('jaw_pivot_y')} | hw_zone_top_y={sg.get('jaw_hardware_zone_top_y')} | "
                 f"mouth_is_open={sg.get('mouth_is_open')} | hw_max_disp={sg.get('hardware_zone_max_displacement_px')}px"
+            )
+
+    gated_segs = [seg for seg in report.segments if seg.presenter_gate]
+    if gated_segs:
+        lines.append("")
+        lines.append(f"Presenter Gates — Blocking, Pre-Assembly ({len(gated_segs)} segment(s)):")
+        for seg in gated_segs:
+            pg = seg.presenter_gate or {}
+            attempts = pg.get("attempts") or []
+            final = pg.get("final") or {}
+            gate_bits = ", ".join(
+                f"{name}={g.get('status')}" for name, g in (final.get("gates") or {}).items()
+            )
+            lines.append(
+                f"  - {seg.id}: {'PASS' if pg.get('passed') else 'FAIL'} "
+                f"after {len(attempts)} attempt(s) | {gate_bits}"
             )
 
     if report.movie_report:

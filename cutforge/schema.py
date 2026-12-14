@@ -285,6 +285,10 @@ class SegmentSpec:
     speaking_mode: str = "auto"  # "auto" | "plate" | "passthrough"
     speaking_animate: bool = True
     speaking_painted_cavity: bool | None = None
+    # v2.16 WS1: caller-asserted lip line (relative [0, 1)). A claim to be CHECKED against
+    # the plate measurement, never a coordinate to render on; disagreement beyond
+    # tolerance fails the segment with RegistrationMismatch.
+    speaking_lip_line_y: float | None = None
     music_bed: MusicBedSpec | None = None
     still_fallback: bool = False
     scene_id: str | None = None
@@ -1493,6 +1497,20 @@ def load_project(
             else:
                 speaking_painted_cavity = raw_pc
 
+        speaking_lip_line_y: float | None = None
+        raw_lly = seg_raw.get("speaking_lip_line_y")
+        if raw_lly is not None:
+            if not _is_number(raw_lly) or not (0.0 <= float(raw_lly) < 1.0):
+                issues.append(
+                    ValidationIssue(
+                        "error",
+                        f"{loc}.speaking_lip_line_y",
+                        "'speaking_lip_line_y' must be a number in [0.0, 1.0) (relative plate height).",
+                    )
+                )
+            else:
+                speaking_lip_line_y = float(raw_lly)
+
         # Theme
         theme = seg_raw.get("theme")
         if not isinstance(theme, str) or theme not in THEMES:
@@ -1718,6 +1736,7 @@ def load_project(
                 speaking_mode=speaking_mode,
                 speaking_animate=speaking_animate,
                 speaking_painted_cavity=speaking_painted_cavity,
+                speaking_lip_line_y=speaking_lip_line_y,
                 music_bed=music_bed_spec,
                 still_fallback=still_fallback_val,
                 scene_id=scene_id_val,

@@ -63,12 +63,36 @@ from .schema import (
     resolve_presenter_placement,
     safe_filename,
 )
+from .gates import run_segment_gates
+from .staged_build import (
+    compute_build_fingerprint,
+    load_manifest,
+    manifest_path,
+    mark_stage,
+    new_manifest,
+    record_failure,
+    record_segment_rendered,
+    record_segment_verified,
+    write_manifest,
+)
+from .performance import (
+    PROFILES as PERFORMANCE_PROFILE_DEFS,
+    MissingPerformanceProfile,
+    apply_performance_to_video,
+    build_performance_lock,
+    measure_mask_top_edge,
+    render_performance_plate_video,
+    resolve_performance_profile,
+)
 from .movie_verify import verify_movie_project
 from .speaking import (
     PaintedCavityError,
+    RegistrationMismatch,
     _load_plate_image,
     measure_plate_geometry,
+    measured_geometry_from_dict,
     render_speaking_plate_video,
+    resolve_speaking_registration,
     screen_speaking_plate,
     verify_speaking_motion,
 )
@@ -103,10 +127,22 @@ class PlannedCompositeLayers:
 class PlannedSpeakingSpec:
     pair_id: str
     mouth_box: tuple[float, float, float, float]
-    mode: str  # "plate" | "passthrough" | "frozen"
+    mode: str  # "plate" | "passthrough" | "frozen" | "performance" (v2.16 WS2)
     canvas_mouth_box: tuple[float, float, float, float]
     painted_cavity: bool | None = None
     measured_geometry: dict[str, Any] | None = None
+    # v2.16 WS1: caller-asserted lip line checked against the plate measurement at
+    # plan and render time (RegistrationMismatch on disagreement). Never rendered on.
+    supplied_lip_line_y: float | None = None
+    # v2.16 WS2: resolved bank performance profile name ("full" | "printed-mask" |
+    # "covered-mouth") or None when the pair carries no profile (legacy path).
+    performance_profile: str | None = None
+    # v2.16 WS3: repair attempts may halve performance amplitude; carried in the
+    # speaking cache key so a repaired render never collides with the failed one.
+    performance_amplitude_scale: float = 1.0
+    # v2.16 WS2: measured warp-lock for masked profiles (pixel-space dict from
+    # performance.PerformanceLock.to_dict(), measured at plan time).
+    performance_lock: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -959,11 +995,24 @@ def check_project(
                         project.width,
                         project.height,
                     )
+                    # Must mirror the plan-side speaking_cache_payload EXACTLY (same
+                    # keys/values) or the rebuilt cache key will not find the render.
+                    try:
+                        _chk_prof = resolve_performance_profile(spk_rec)
+                    except MissingPerformanceProfile:
+                        _chk_prof = None
+                    _chk_perf_name = (
+                        _chk_prof.name
+                        if (_chk_prof is not None and _chk_prof.lock_mode == "none")
+                        else None
+                    )
                     spk_cache_payload: dict[str, Any] = {
                         "pair_id": spk_rec.id,
                         "mouth_box": list(spk_rec.mouth_box),
                         "mode": eff_mode,
                         "painted_cavity": seg.speaking_painted_cavity,
+                        "supplied_lip_line_y": seg.speaking_lip_line_y,
+                        "performance_profile": _chk_perf_name,
                     }
                     rendered_cand: Path | None = None
                     if seg_narration_prep is not None:
@@ -1310,7 +1359,16 @@ def plan_project(
                         spk_h -= 1
                     try:
                         plate_im = _load_plate_image(v_path, width=spk_w, height=spk_h)
-                        geom = measure_plate_geometry(plate_im, spk_rec.mouth_box)
+                        registration = None
+                        if seg.speaking_lip_line_y is not None:
+                            registration = resolve_speaking_registration(
+                                plate_im,
+                                spk_rec.mouth_box,
+                                supplied_lip_line_y=seg.speaking_lip_line_y,
+                            )
+                            geom = registration.geometry
+                        else:
+                            geom = measure_plate_geometry(plate_im, spk_rec.mouth_box)
                         if seg.speaking_painted_cavity is True and geom.mouth_is_open:
                             raise PaintedCavityError(
                                 f"Painted oral cavity REFUSED for segment '{seg.id}' (pair '{spk_rec.id}'): "
@@ -1319,6 +1377,8 @@ def plan_project(
                                 "animation must be warp-only."
                             )
                         measured_geom_dict = geom.to_dict()
+                        if registration is not None:
+                            measured_geom_dict["registration"] = registration.to_dict()
                     except (PaintedCavityError, VerificationError, FFmpegError, OSError) as exc:
                         post_probe_errors.append(
                             ValidationIssue(
@@ -1333,6 +1393,36 @@ def plan_project(
                     project.width,
                     project.height,
                 )
+                # v2.16 WS2: the pair's performance profile rides the plan. A masked
+                # profile (lock != none) on a mouth-animated pair is inconsistent bank
+                # data and fails closed; no profile keeps the legacy path with a warning.
+                perf_name: str | None = None
+                try:
+                    _prof = resolve_performance_profile(spk_rec)
+                except MissingPerformanceProfile as exc:
+                    _prof = None
+                    post_probe_errors.append(
+                        ValidationIssue("error", f"segment '{seg.id}'.speaking", str(exc))
+                    )
+                if _prof is not None:
+                    if _prof.lock_mode != "none":
+                        post_probe_errors.append(
+                            ValidationIssue(
+                                "error",
+                                f"segment '{seg.id}'.speaking",
+                                f"Bank pair '{spk_rec.id}' carries masked performance profile '{_prof.name}' " 
+                                "but is not marked mask_frozen; a masked profile requires a mask_frozen pair " 
+                                "(its mouth is never animated). Fix the bank record.",
+                            )
+                        )
+                    else:
+                        perf_name = _prof.name
+                elif spk_rec.performance_profile is None and eff_mode == "plate":
+                    warnings.append(
+                        f"[warning] segment '{seg.id}'.speaking: bank pair '{spk_rec.id}' has no " 
+                        "performance_profile (v2.16 WS2); the legacy jaw-only path is used. Set one with " 
+                        f"`cutforge bank set-performance-profile {spk_rec.id} full`."
+                    )
                 speaking_plan = PlannedSpeakingSpec(
                     pair_id=spk_rec.id,
                     mouth_box=spk_rec.mouth_box,
@@ -1340,13 +1430,80 @@ def plan_project(
                     canvas_mouth_box=canvas_mb,
                     painted_cavity=seg.speaking_painted_cavity,
                     measured_geometry=measured_geom_dict,
+                    supplied_lip_line_y=seg.speaking_lip_line_y,
+                    performance_profile=perf_name,
                 )
                 speaking_cache_payload = {
                     "pair_id": spk_rec.id,
                     "mouth_box": list(spk_rec.mouth_box),
                     "mode": eff_mode,
                     "painted_cavity": seg.speaking_painted_cavity,
+                    "supplied_lip_line_y": seg.speaking_lip_line_y,
+                    "performance_profile": perf_name,
                 }
+            elif spk_exempt and spk_rec is not None and spk_rec.performance_profile is not None:
+                # v2.16 WS2: masked pair WITH a performance profile -> performance mode.
+                # The warp-lock is MEASURED on the plate here (mask top edge for
+                # covered-mouth; the banked mouth box for printed-mask) and rides the
+                # plan + cache payload, so a re-measured lock re-renders.
+                try:
+                    _prof = resolve_performance_profile(spk_rec)
+                    if _prof is None:
+                        raise MissingPerformanceProfile(
+                            f"Bank pair '{spk_rec.id}' performance_profile did not resolve."
+                        )
+                    spk_w = (comp_layers.presenter_info.width or project.width) if comp_layers is not None else project.width
+                    spk_h = (comp_layers.presenter_info.height or project.height) if comp_layers is not None else project.height
+                    if spk_w > 2 and spk_w % 2 == 1:
+                        spk_w -= 1
+                    if spk_h > 2 and spk_h % 2 == 1:
+                        spk_h -= 1
+                    plate_im = _load_plate_image(v_path, width=spk_w, height=spk_h)
+                    mask_top_y = measure_mask_top_edge(plate_im) if _prof.lock_mode == "below-y" else None
+                    lock = build_performance_lock(
+                        _prof, (spk_w, spk_h), mouth_box=spk_rec.mouth_box, mask_top_y=mask_top_y
+                    )
+                    lock_dict = lock.to_dict()
+                    lock_dict["profile"] = _prof.name
+                    lock_dict["plate_size"] = [spk_w, spk_h]
+                    if mask_top_y is not None:
+                        lock_dict["mask_top_y"] = round(float(mask_top_y), 6)
+                    mb = spk_rec.mouth_box if spk_rec.mouth_box is not None else (0.0, 0.0, 0.0, 0.0)
+                    canvas_mb = _map_mouth_box_to_canvas(
+                        mb,
+                        comp_layers.placement_box if comp_layers is not None else None,
+                        project.width,
+                        project.height,
+                    )
+                    speaking_plan = PlannedSpeakingSpec(
+                        pair_id=spk_rec.id,
+                        mouth_box=mb,
+                        mode="performance",
+                        canvas_mouth_box=canvas_mb,
+                        performance_profile=_prof.name,
+                        performance_lock=lock_dict,
+                    )
+                    speaking_cache_payload = {
+                        "pair_id": spk_rec.id,
+                        "mouth_box": list(mb),
+                        "mode": "performance",
+                        "performance_profile": _prof.name,
+                        "performance_lock": lock_dict,
+                    }
+                except (MissingPerformanceProfile, VerificationError, FFmpegError, OSError) as exc:
+                    post_probe_errors.append(
+                        ValidationIssue(
+                            "error",
+                            f"segment '{seg.id}'.speaking",
+                            str(exc),
+                        )
+                    )
+            elif spk_exempt and spk_rec is not None:
+                warnings.append(
+                    f"[warning] segment '{seg.id}'.speaking: masked bank pair '{spk_rec.id}' has no " 
+                    "performance_profile (v2.16 WS2); it will render as a still plate. Set one with " 
+                    f"`cutforge bank set-performance-profile {spk_rec.id} <full|printed-mask|covered-mouth>`."
+                )
 
         cache_key = compute_segment_cache_key(
             visual_hash=v_hash,
@@ -1939,7 +2096,7 @@ def render_segment(
 
     # Plate-driven speaking shot (v2.7): animate mouth from line audio into cached MP4,
     # then feed directly into the single existing visual/composite/treatment/card pipeline.
-    if seg.speaking is not None and seg.speaking.mode == "plate":
+    if seg.speaking is not None and seg.speaking.mode in ("plate", "performance"):
         speaking_dir = plan.paths.cache_dir / "speaking"
         speaking_dir.mkdir(parents=True, exist_ok=True)
         spk_w = (seg.composite_layers.presenter_info.width or W) if seg.composite_layers else W
@@ -1955,6 +2112,10 @@ def render_segment(
                 "narration_hash": seg.narration.wav_hash,
                 "mouth_box": list(seg.speaking.mouth_box),
                 "painted_cavity": seg.speaking.painted_cavity,
+                "supplied_lip_line_y": seg.speaking.supplied_lip_line_y,
+                "performance_profile": seg.speaking.performance_profile,
+                "performance_amplitude_scale": seg.speaking.performance_amplitude_scale,
+                "performance_lock": seg.speaking.performance_lock,
                 "width": spk_w,
                 "height": spk_h,
                 "fps": FPS,
@@ -1965,6 +2126,22 @@ def render_segment(
         spk_mp4 = speaking_dir / f"{seg.spec.id}_{spk_key}.mp4"
         if _is_valid_cached_render(spk_mp4, dur):
             spk_info = probe_media(spk_mp4)
+        elif seg.speaking.mode == "performance":
+            # v2.16 WS2: masked-profile performance render (no jaw warp, ever).
+            _prof = PERFORMANCE_PROFILE_DEFS[seg.speaking.performance_profile]
+            _mb = seg.speaking.mouth_box
+            spk_mp4, spk_info = render_performance_plate_video(
+                seg.visual_path,
+                seg.narration.wav_path,
+                spk_mp4,
+                profile=_prof,
+                mouth_box=_mb if (_mb[2] > 0 and _mb[3] > 0) else None,
+                width=spk_w,
+                height=spk_h,
+                fps=FPS,
+                duration=dur,
+                amplitude_scale=seg.speaking.performance_amplitude_scale,
+            )
         else:
             spk_mp4, spk_info = render_speaking_plate_video(
                 seg.visual_path,
@@ -1976,7 +2153,38 @@ def render_segment(
                 fps=FPS,
                 duration=dur,
                 painted_cavity=seg.speaking.painted_cavity,
+                supplied_lip_line_y=seg.speaking.supplied_lip_line_y,
             )
+            if seg.speaking.performance_profile == "full":
+                # v2.16 WS2: performance post-pass — head/eye/body life on top of the
+                # jaw warp, as its own cached artifact.
+                perf_key = sha256_json(
+                    {
+                        "kind": "performance_full",
+                        "speaking_key": spk_key,
+                        "amplitude_scale": seg.speaking.performance_amplitude_scale,
+                        "tool_version": __version__,
+                    }
+                )[:24]
+                perf_mp4 = speaking_dir / f"{seg.spec.id}_perf_{perf_key}.mp4"
+                if _is_valid_cached_render(perf_mp4, dur):
+                    perf_info = probe_media(perf_mp4)
+                else:
+                    _geom = (
+                        measured_geometry_from_dict(seg.speaking.measured_geometry)
+                        if seg.speaking.measured_geometry is not None
+                        else None
+                    )
+                    perf_mp4, perf_info = apply_performance_to_video(
+                        spk_mp4,
+                        perf_mp4,
+                        profile=PERFORMANCE_PROFILE_DEFS["full"],
+                        mouth_box=seg.speaking.mouth_box,
+                        geometry=_geom,
+                        fps=FPS,
+                        amplitude_scale=seg.speaking.performance_amplitude_scale,
+                    )
+                spk_mp4, spk_info = perf_mp4, perf_info
 
         if seg.spec.visual.kind == "composite" and seg.composite_layers is not None:
             new_layers = replace(seg.composite_layers, presenter_path=spk_mp4, presenter_info=spk_info)
@@ -2528,6 +2736,128 @@ def _capture_frame(video_path: Path, timestamp_seconds: float, out_path: Path) -
     os.replace(tmp_path, out_path)
 
 
+class SegmentGateFailure(BuildError):
+    """Raised when a presenter segment still fails its blocking gates after bounded
+    repair attempts (v2.16 WS3). Assembly never receives an unverified segment."""
+
+    def __init__(self, segment_id: str, attempts: list[dict[str, Any]]) -> None:
+        self.segment_id = segment_id
+        self.attempts = attempts
+        last = attempts[-1] if attempts else {}
+        super().__init__(
+            f"Presenter gates failed for segment '{segment_id}' after "
+            f"{len(attempts)} attempt(s): {last.get('reason', 'no gate report')}"
+        )
+
+
+def _conservative_repair(seg: "PlannedSegment") -> "PlannedSegment":
+    """Conservative re-render parameters for a gate-failed presenter segment (WS3).
+
+    Drops the painted cavity (warp-only is the conservative treatment) and halves the
+    performance amplitude (floor 0.25). The speaking cache key carries both values, so
+    a repaired render never collides with the failed one.
+    """
+    spk = seg.speaking
+    if spk is None:
+        return seg
+    new_spk = replace(
+        spk,
+        painted_cavity=False if spk.painted_cavity is not False else spk.painted_cavity,
+        performance_amplitude_scale=max(0.25, spk.performance_amplitude_scale * 0.5),
+    )
+    return replace(seg, speaking=new_spk)
+
+
+def _render_with_gates(
+    plan: "EpisodePlan",
+    seg: "PlannedSegment",
+    *,
+    fonts: "ResolvedFonts | None",
+    max_repairs: int = 2,
+    resumed_verified: "set[str] | None" = None,
+) -> tuple["PlannedSegment", dict[str, Any], bool]:
+    """Render one presenter segment and run its blocking gates (v2.16 WS3).
+
+    On gate failure the segment is re-rendered with conservative parameters (bounded:
+    `max_repairs` repair attempts). Returns (final_segment, gate_report, cache_hit).
+    Raises `SegmentGateFailure` when the segment still fails after the last attempt.
+    """
+    # v2.16 WS5: a fingerprint-matching manifest may record this segment as already
+    # gate-verified; when its cached render is still valid, the earlier gate
+    # evidence stands and the gates are not re-run.
+    if resumed_verified and seg.spec.id in resumed_verified and _is_valid_cached_render(seg.cached_render_path, seg.duration):
+        resumed_report = {
+            "passed": True,
+            "attempts": [],
+            "final": {
+                "segment_id": seg.spec.id,
+                "mode": seg.speaking.mode if seg.speaking is not None else None,
+                "resumed": True,
+                "reason": "Gate verification carried over from the staged-build manifest (fingerprint match); gates not re-run.",
+            },
+            "repaired": False,
+            "resumed": True,
+        }
+        return seg, resumed_report, True
+
+    evidence_root = plan.paths.cache_dir / "verify"
+    geometry = None
+    if seg.speaking is not None and seg.speaking.measured_geometry is not None and seg.composite_layers is None:
+        try:
+            geometry = measured_geometry_from_dict(seg.speaking.measured_geometry)
+        except (KeyError, TypeError, ValueError):
+            geometry = None
+
+    attempts: list[dict[str, Any]] = []
+    current = seg
+    first_hit = False
+    for attempt in range(max_repairs + 1):
+        _, hit = render_segment(plan, current, fonts=fonts)
+        if attempt == 0:
+            first_hit = hit
+        assert current.speaking is not None
+        gate = run_segment_gates(
+            segment_id=current.spec.id,
+            render_path=current.cached_render_path,
+            audio_path=current.narration.wav_path,
+            canvas_mouth_box=current.speaking.canvas_mouth_box,
+            geometry=geometry,
+            mode=current.speaking.mode,
+            profile_name=current.speaking.performance_profile,
+            duration=current.duration,
+            evidence_dir=evidence_root,
+            plate_path=current.visual_path if current.composite_layers is None else None,
+            performance_lock=(
+                current.speaking.performance_lock if current.composite_layers is None else None
+            ),
+        )
+        gate["attempt"] = attempt
+        attempts.append(gate)
+        if gate["passed"]:
+            report = {
+                "passed": True,
+                "attempts": attempts,
+                "final": gate,
+                "repaired": attempt > 0,
+            }
+            return current, report, first_hit and attempt == 0
+        print(
+            f"  [GATE FAIL]  segment '{current.spec.id}' attempt {attempt}: {gate['reason']}",
+            file=sys.stderr,
+        )
+        if attempt < max_repairs:
+            current = _conservative_repair(current)
+            # Force a fresh segment render under the repaired parameters. (The
+            # canonical cache path is reused deliberately: the gate re-verifies the
+            # artifact on every build, so a repaired render cached under the plan key
+            # is re-checked before it can ever reach assembly.)
+            try:
+                current.cached_render_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    raise SegmentGateFailure(seg.spec.id, attempts)
+
+
 def build_project(
     project_path: Path,
     *,
@@ -2538,6 +2868,7 @@ def build_project(
     crossfade_override: bool | None = None,
     db_path: Path | None = None,
     progress_callback: Callable[[str, int, int], None] | None = None,
+    resume: bool = False,
 ) -> BuildReport:
     """Execute the full deterministic CutForge build pipeline."""
     def _emit_progress(message: str, current: int, total: int) -> None:
@@ -2578,6 +2909,35 @@ def build_project(
     fonts: ResolvedFonts | None = None
     if any(len(s.spec.cards) > 0 for s in plan.segments):
         fonts = resolve_fonts()
+
+    # v2.16 WS5: staged-build manifest. Planning completes scan/script/voices; the
+    # manifest then tracks shots/gates/assembly so a failed build names its resume
+    # point and `resume=True` can carry gate verification across runs.
+    fingerprint = compute_build_fingerprint(
+        project_path=project_path,
+        style=plan.project.style,
+        segment_cache_keys=[s.cache_key for s in plan.segments],
+    )
+    mpath = manifest_path(plan.paths.cache_dir)
+    manifest = new_manifest(fingerprint=fingerprint, project_title=plan.project.title)
+    resumed_verified: set[str] = set()
+    if resume:
+        prior = load_manifest(mpath)
+        if prior is not None and prior.get("fingerprint") == fingerprint:
+            manifest = prior
+            manifest["status"] = "in_progress"
+            manifest["failed_stage"] = None
+            manifest["failed_segment"] = None
+            manifest["error"] = None
+            resumed_verified = set(manifest.get("verified_segments") or [])
+            if resumed_verified:
+                print(f"  [RESUME]     carrying gate verification for: {', '.join(sorted(resumed_verified))}")
+        elif prior is not None:
+            print("  [RESUME]     manifest fingerprint mismatch; starting a full staged build.")
+    for _stage in ("scan", "script", "voices"):
+        mark_stage(manifest, _stage, "complete")
+    mark_stage(manifest, "shots", "in_progress")
+    write_manifest(mpath, manifest)
 
     # Step 3: Sequential cached segment renders
     seg_reports: list[SegmentReportEntry] = []
@@ -2625,7 +2985,30 @@ def build_project(
             )
             continue
 
-        _, hit = render_segment(plan, seg, fonts=fonts)
+        gate_report: dict[str, Any] | None = None
+        _is_gated = seg.speaking is not None and seg.speaking.mode in ("plate", "performance")
+        try:
+            if _is_gated:
+                # v2.16 WS3: presenter segments are gated before they may reach assembly.
+                seg, gate_report, hit = _render_with_gates(
+                    plan, seg, fonts=fonts, resumed_verified=resumed_verified
+                )
+                print(f"  [GATE PASS]  segment '{seg.spec.id}' ({len(gate_report['attempts'])} attempt(s))")
+            else:
+                _, hit = render_segment(plan, seg, fonts=fonts)
+        except BuildError as exc:
+            record_failure(
+                manifest,
+                stage="gates" if _is_gated else "shots",
+                segment_id=seg.spec.id,
+                error=str(exc),
+            )
+            write_manifest(mpath, manifest)
+            raise
+        record_segment_rendered(manifest, seg.spec.id)
+        if gate_report is not None and gate_report.get("passed"):
+            record_segment_verified(manifest, seg.spec.id)
+        write_manifest(mpath, manifest)
         if hit:
             cache_hits += 1
             status = "hit"
@@ -2651,6 +3034,7 @@ def build_project(
                 capture_provenance=cap_prov,
                 composite=comp_report,
                 speaking_geometry=spk_geom_report,
+                presenter_gate=gate_report,
             )
         )
 
@@ -2660,11 +3044,35 @@ def build_project(
     frame_paths: list[Path] = []
     srt_path_str: str | None = None
 
+    # v2.16 WS5: shots/gates stages close out only when every segment is accounted
+    # for (a partial --only build leaves them in progress, honestly).
+    _all_ids = {s.spec.id for s in plan.segments}
+    _gated_ids = {
+        s.spec.id
+        for s in plan.segments
+        if s.speaking is not None and s.speaking.mode in ("plate", "performance")
+    }
+    if _all_ids <= set(manifest.get("rendered_segments") or []):
+        mark_stage(manifest, "shots", "complete")
+    if _gated_ids <= set(manifest.get("verified_segments") or []):
+        mark_stage(manifest, "gates", "complete")
+    write_manifest(mpath, manifest)
+
     if only_set is None:
         _emit_progress("Finishing…", total_segs + 1, total_segs + 2)
         # Step 4: Assemble master
         print("Assembling master...")
-        master_info = assemble_master(plan)
+        mark_stage(manifest, "assembly", "in_progress")
+        write_manifest(mpath, manifest)
+        try:
+            master_info = assemble_master(plan)
+        except BuildError as exc:
+            record_failure(manifest, stage="assembly", segment_id=None, error=str(exc))
+            write_manifest(mpath, manifest)
+            raise
+        mark_stage(manifest, "assembly", "complete")
+        manifest["status"] = "complete"
+        write_manifest(mpath, manifest)
         print(
             f"  [MASTER OK]  {master_info.path.name} "
             f"({master_info.duration:.2f}s, {master_info.size_bytes / 1_000_000:.2f} MB)"

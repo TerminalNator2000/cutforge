@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS characters (
   role_notes     TEXT,
   mouth_box      TEXT,
   mask_frozen    INTEGER NOT NULL DEFAULT 0 CHECK (mask_frozen IN (0,1)),
+  performance_profile TEXT CHECK (performance_profile IS NULL OR performance_profile IN ('full','printed-mask','covered-mouth')),
   source_kind    TEXT,
   source_clip_name TEXT,
   source_clip_sha256 TEXT,
@@ -216,6 +217,9 @@ class CharacterRecord:
     role_notes: str | None = None
     mouth_box: tuple[float, float, float, float] | None = None
     mask_frozen: bool = False
+    # v2.16 WS2: presenter performance profile ("full" | "printed-mask" |
+    # "covered-mouth"); None = no profile (legacy rendering path).
+    performance_profile: str | None = None
     source_kind: str | None = None  # "clip" | "audio" | None
     source_clip_name: str | None = None
     source_clip_sha256: str | None = None
@@ -267,6 +271,8 @@ class CharacterRecord:
             }
         if self.mask_frozen:
             avatar_obj["mask_frozen"] = True
+        if self.performance_profile:
+            avatar_obj["performance_profile"] = self.performance_profile
         status_out = "retired" if self.status == "retired" else (self.seed_note or "active")
         out: dict[str, Any] = {
             "id": self.id,
@@ -616,6 +622,11 @@ def _connect(db_path: Path) -> sqlite3.Connection:
         conn.execute(
             "ALTER TABLE characters ADD COLUMN mask_frozen INTEGER NOT NULL DEFAULT 0 CHECK (mask_frozen IN (0,1));"
         )
+    if "performance_profile" not in cols:
+        conn.execute(
+            "ALTER TABLE characters ADD COLUMN performance_profile TEXT "
+            "CHECK (performance_profile IS NULL OR performance_profile IN ('full','printed-mask','covered-mouth'));"
+        )
     if "source_kind" not in cols:
         conn.execute("ALTER TABLE characters ADD COLUMN source_kind TEXT;")
     if "source_clip_name" not in cols:
@@ -691,6 +702,21 @@ def probe_voice_reachable(
             return VoiceCheckResult(voice_id=voice_id, reachable=True, error=None)
         except (TTSError, FFmpegError, VerificationError, OSError) as exc:
             return VoiceCheckResult(voice_id=voice_id, reachable=False, error=str(exc))
+
+
+# v2.16 WS2: presenter performance profiles. "full" = mouth animation + performance
+# motion; "printed-mask" = head/body motion with a frozen printed mouth zone;
+# "covered-mouth" = performance above a warp-locked mask only, mouth never animated.
+PERFORMANCE_PROFILES: tuple[str, ...] = ("full", "printed-mask", "covered-mouth")
+
+
+def parse_performance_profile(raw: Any) -> str:
+    """Validate a performance profile name; returns the canonical string."""
+    if not isinstance(raw, str) or raw.strip().lower() not in PERFORMANCE_PROFILES:
+        raise BankValidationError(
+            f"Invalid performance_profile {raw!r}; expected one of: {', '.join(PERFORMANCE_PROFILES)}."
+        )
+    return raw.strip().lower()
 
 
 def parse_mouth_box(raw: Any) -> tuple[float, float, float, float]:
@@ -819,6 +845,7 @@ def _load_character_from_conn(conn: sqlite3.Connection, char_id: str) -> Charact
         role_notes=row["role_notes"] if "role_notes" in row.keys() else None,
         mouth_box=_deserialize_mouth_box_db(row["mouth_box"]) if "mouth_box" in row.keys() else None,
         mask_frozen=bool(row["mask_frozen"]) if "mask_frozen" in row.keys() else False,
+        performance_profile=(row["performance_profile"] if "performance_profile" in row.keys() else None),
         source_kind=row["source_kind"] if "source_kind" in row.keys() else None,
         source_clip_name=row["source_clip_name"] if "source_clip_name" in row.keys() else None,
         source_clip_sha256=row["source_clip_sha256"] if "source_clip_sha256" in row.keys() else None,
@@ -883,6 +910,7 @@ def _normalize_pair_input(
         rules: list[str] = []
         mouth_box = None
         mask_frozen = False
+        performance_profile = None
     else:
         ak = raw_avatar.get("kind")
         if not isinstance(ak, str) or not ak.strip():
@@ -935,6 +963,18 @@ def _normalize_pair_input(
         else:
             errors.append("'mask_frozen' must be a boolean if provided.")
             mask_frozen = False
+
+        performance_profile: str | None = None
+        raw_pp = (
+            raw_avatar.get("performance_profile")
+            if raw_avatar.get("performance_profile") is not None
+            else raw.get("performance_profile")
+        )
+        if raw_pp is not None:
+            try:
+                performance_profile = parse_performance_profile(raw_pp)
+            except BankValidationError as exc:
+                errors.append(str(exc))
 
     # Voice
     raw_voice = raw.get("voice") or {}
@@ -1125,6 +1165,7 @@ def _normalize_pair_input(
         "role_notes": role_notes,
         "mouth_box": mouth_box,
         "mask_frozen": mask_frozen,
+        "performance_profile": performance_profile,
         "source_kind": source_kind_val,
         "source_clip_name": source_clip_name_val,
         "source_clip_sha256": source_clip_sha_val,
@@ -1189,11 +1230,11 @@ def _write_character_rows(
           id, name, gender, avatar_kind,
           voice_provider, voice_id, voice_name, voice_gender,
           accent_text, accent_tag, canon, status, seed_note,
-          voice_verified, role_notes, mouth_box, mask_frozen,
+          voice_verified, role_notes, mouth_box, mask_frozen, performance_profile,
           source_kind, source_clip_name, source_clip_sha256,
           voice_ref_path, voice_ref_duration, voice_ref_loudness_lufs,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """,
         (
             cid,
@@ -1213,6 +1254,7 @@ def _write_character_rows(
             norm.get("role_notes"),
             _serialize_mouth_box_db(norm.get("mouth_box")),
             1 if norm.get("mask_frozen", False) else 0,
+            norm.get("performance_profile"),
             norm.get("source_kind"),
             norm.get("source_clip_name"),
             norm.get("source_clip_sha256"),
@@ -3039,6 +3081,33 @@ def set_character_mask_frozen(
             conn.execute(
                 "UPDATE characters SET mask_frozen = ?, updated_at = ? WHERE id = ?;",
                 (1 if mask_frozen else 0, now, char_id),
+            )
+        updated = _load_character_from_conn(conn, char_id)
+        assert updated is not None
+        return updated
+    finally:
+        conn.close()
+
+
+def set_character_performance_profile(
+    char_id: str,
+    profile: str | None,
+    *,
+    db_path: Path | None = None,
+) -> CharacterRecord:
+    """Set (or clear, with None) the v2.16 performance profile on an existing character."""
+    value = parse_performance_profile(profile) if profile is not None else None
+    resolved_db = resolve_bank_db_path(db_path, require_exists=True)
+    conn = _connect(resolved_db)
+    try:
+        rec = _load_character_from_conn(conn, char_id)
+        if rec is None:
+            raise BankError(f"Character '{char_id}' not found in bank.")
+        now = _utc_now_iso()
+        with conn:
+            conn.execute(
+                "UPDATE characters SET performance_profile = ?, updated_at = ? WHERE id = ?;",
+                (value, now, char_id),
             )
         updated = _load_character_from_conn(conn, char_id)
         assert updated is not None
