@@ -43,7 +43,14 @@ from ..cache import sha256_file
 from ..cards import render_full_card_still, resolve_fonts
 from ..media import FFmpegError, atomic_tmp_path, probe_media, resolve_binary, run_ffmpeg
 from ..provider_config import format_generating_with_header
-from ..schema import DEFAULT_FPS, DEFAULT_GAP_SECONDS, check_image_has_alpha, safe_filename
+from ..schema import (
+    DEFAULT_FPS,
+    DEFAULT_GAP_SECONDS,
+    DEFAULT_VIDEO_STYLE,
+    check_image_has_alpha,
+    normalize_video_style_value,
+    safe_filename,
+)
 from .comfyui_gen import ComfyUIGenerationError, generate_comfyui_video
 from .models import (
     ApprovalError,
@@ -2185,8 +2192,10 @@ def compile_movie(
 
     gen_provider = str(req_data.get("provider") or plan.get("_provider") or "unknown")
     gen_model = str(req_data.get("model") or plan.get("_model") or "unknown")
+    gen_style = normalize_video_style_value(req_data.get("style")) or DEFAULT_VIDEO_STYLE
     project_payload: dict[str, Any] = {
         "title": plan["title"],
+        "style": gen_style,
         "width": width,
         "height": height,
         "fps": int(fps),
@@ -2198,6 +2207,7 @@ def compile_movie(
             "provider": gen_provider,
             "model": gen_model,
             "is_mock": gen_provider.lower() == "mock",
+            "style": gen_style,
         },
         "movie": movie_meta,
         "segments": segments,

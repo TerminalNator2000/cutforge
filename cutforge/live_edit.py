@@ -22,11 +22,13 @@ from .preview_export import (
 )
 from .project_ops import discover_workspace_projects
 from .schema import (
+    DEFAULT_VIDEO_STYLE,
     MAX_LIVE_EDIT_SPEED,
     MAX_LIVE_EDIT_VOLUME,
     MIN_LIVE_EDIT_SPEED,
     MIN_LIVE_EDIT_VOLUME,
     get_project_paths,
+    normalize_video_style_value,
     safe_filename,
 )
 
@@ -172,12 +174,32 @@ def list_video_scenes(project_path: Path) -> dict[str, Any]:
     return {
         "title": str(data.get("title") or resolved.parent.name),
         "path": str(resolved),
+        "style": normalize_video_style_value(data.get("style")) or DEFAULT_VIDEO_STYLE,
         "scenes": scenes,
         "scene_count": len(scenes),
         "duration_seconds": round(total_dur, 2) if total_dur > 0 else None,
         "duration_human": human_duration(total_dur if total_dur > 0 else None),
         "can_undo": has_undo(resolved),
     }
+
+
+def update_video_style(project_path: Path, style: str) -> dict[str, Any]:
+    """Re-stamp a project's video style ("realistic" or "animation") in place.
+
+    Changing the style before building changes which generated plates the
+    build produces and — via the style entry in the segment render cache
+    key — guarantees renders from the other style are never reused.
+    """
+    resolved, data, raw_text = _read_project_json(project_path)
+    new_style = normalize_video_style_value(style)
+    if new_style is None:
+        raise LiveEditError("Video style must be Realistic or Animation.")
+    _push_undo_snapshot(resolved, raw_text)
+    data["style"] = new_style
+    _atomic_write_json(resolved, data)
+    result = list_video_scenes(resolved)
+    result["ok"] = True
+    return result
 
 
 def update_segment_edit(

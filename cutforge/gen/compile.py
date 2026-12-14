@@ -28,7 +28,7 @@ from .models import (
 from .rules_longform import longform_theme_for_segment
 from .rules_training import training_theme_for_segment
 from .comfyui_gen import generate_comfyui_image
-from .visual_gen import generate_gemini_visual_plate
+from .visual_gen import generate_gemini_visual_plate, styled_plate_prompt
 from .workflow import GENERATED_VISUAL_KINDS
 
 
@@ -302,7 +302,10 @@ def compile_draft(
         )
 
         if wants_ai_plate:
-            plate_prompt = (vis.get("prompt") or seg.get("on_screen_text") or plan["title"]).strip()
+            plate_prompt = styled_plate_prompt(
+                (vis.get("prompt") or seg.get("on_screen_text") or plan["title"]).strip(),
+                request.style,
+            )
             if use_comfyui_plates:
                 png_path = generate_comfyui_image(
                     plate_prompt,
@@ -525,6 +528,7 @@ def compile_draft(
                     "provider": str(gr.get("provider")),
                     "model": str(gr.get("model") or "unknown"),
                     "is_mock": bool(gr.get("is_mock", str(gr.get("provider")).lower() == "mock")),
+                    "style": request.style,
                 }
         except (OSError, json.JSONDecodeError):
             pass
@@ -532,6 +536,7 @@ def compile_draft(
     project_data: dict[str, Any] = {
         "title": plan["title"],
         "lane": lane,
+        "style": request.style,
         "width": request.canvas_width,
         "height": request.canvas_height,
         "fps": 30,
@@ -660,6 +665,7 @@ def compile_draft(
             "chapters_txt_path": str(chapters_txt_path) if chapters_txt_path else None,
             "template": plan["template"],
             "title": plan["title"],
+            "style": request.style,
             "missing_asset_count": len(missing_assets),
             "missing_assets": missing_assets,
             "segments": report_segments,

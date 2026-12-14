@@ -81,6 +81,7 @@ from .live_edit import (
     split_segment_at_playhead,
     undo_last_edit,
     update_segment_edit,
+    update_video_style,
 )
 from .media import atomic_tmp_path
 from .pipeline import BuildError, build_project
@@ -621,6 +622,12 @@ class CaptureUIController:
         if target is None:
             raise LiveEditError("Pick a video first.")
         return list_video_scenes(target)
+
+    def set_video_style(self, style: str, project_path_str: str | None = None) -> dict[str, Any]:
+        target = Path(project_path_str).resolve() if project_path_str else self.current_project
+        if target is None:
+            raise LiveEditError("Pick a video first.")
+        return update_video_style(target, style)
 
     def update_live_edit(
         self,
@@ -1299,6 +1306,14 @@ def create_capture_ui_server(
                     self._send_json(200, res)
                     return
 
+                if path == "/api/videos/style":
+                    res = controller.set_video_style(
+                        str(body.get("style") or ""),
+                        project_path_str=body.get("project_path"),
+                    )
+                    self._send_json(200, res)
+                    return
+
                 if path == "/api/videos/delete":
                     res = controller.delete_home_video(
                         str(body.get("path") or body.get("project") or ""),
@@ -1438,6 +1453,7 @@ def create_capture_ui_server(
                         target_minutes=15.0 if raw_mins is None else raw_mins,
                         provider=str(body.get("provider") or "gemini"),
                         visual_gen=str(body.get("visual_gen") or "local"),
+                        style=str(body.get("style") or "realistic"),
                         webcam_clips=body.get("webcam_clips") or [],
                         voice_name=str(body.get("voice_name") or "default"),
                         voice_speed=int(body.get("voice_speed") or 100),

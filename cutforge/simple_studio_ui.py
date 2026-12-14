@@ -699,6 +699,13 @@ SIMPLE_STUDIO_HTML = r"""<!DOCTYPE html>
             <textarea id="newVideoIdea" placeholder="Write a few sentences about your topic, steps, or story..."></textarea>
           </div>
           <div class="field">
+            <label id="videoStyleLabel">Video style</label>
+            <div id="styleChoices" class="choice-row" role="group" aria-labelledby="videoStyleLabel">
+              <button class="choice-chip selected" data-style="realistic" type="button">Realistic</button>
+              <button class="choice-chip" data-style="animation" type="button">Animation</button>
+            </div>
+          </div>
+          <div class="field">
             <label>How long should it be?</label>
             <div id="lengthChoices" class="choice-row">
               <button class="choice-chip selected" data-minutes="1" type="button">About 1 minute (Recommended)</button>
@@ -896,6 +903,18 @@ SIMPLE_STUDIO_HTML = r"""<!DOCTYPE html>
               <input id="liveVolumeSlider" type="range" min="0" max="150" step="5" value="100" aria-label="Clip volume" />
               <div class="lead" style="font-size:13px;">Slide above 100% to boost quiet speech when making the final video.</div>
             </div>
+          </div>
+        </div>
+
+        <!-- Video style switch (change before making the video) -->
+        <div class="card">
+          <div class="field" style="margin-bottom:0;">
+            <label id="workspaceStyleLabel">Video style</label>
+            <div id="workspaceStyleChoices" class="choice-row" role="group" aria-labelledby="workspaceStyleLabel">
+              <button class="choice-chip selected" data-style="realistic" type="button">Realistic</button>
+              <button class="choice-chip" data-style="animation" type="button">Animation</button>
+            </div>
+            <p class="lead" style="margin-top:8px;">Pick how this video looks before you make it. Changing the style saves right away.</p>
           </div>
         </div>
 
@@ -1161,6 +1180,8 @@ const state = {
   saveTimer: null,
   draftDir: null,
   selectedMinutes: 1,
+  selectedStyle: "realistic",
+  activeStyle: "realistic",
   selectedPresenterName: "",
   selectedVoiceLabel: "",
   recording: false,
@@ -1185,6 +1206,22 @@ function showFriendlyError(msg) {
 
 function hideFriendlyError() {
   document.getElementById("globalErrorBanner").classList.add("hidden");
+}
+
+function markStyleChips(containerId, style) {
+  const host = document.getElementById(containerId);
+  if (!host) return;
+  host.querySelectorAll(".choice-chip").forEach((c) => {
+    c.classList.toggle("selected", c.getAttribute("data-style") === style);
+  });
+}
+
+function bindStyleChips(containerId, fn) {
+  const host = document.getElementById(containerId);
+  if (!host) return;
+  host.querySelectorAll(".choice-chip").forEach((chip) => {
+    chip.addEventListener("click", () => fn(chip.getAttribute("data-style") || "realistic"));
+  });
 }
 
 function fmtShortTime(sec) {
@@ -1501,6 +1538,8 @@ async function openVideoWorkspace(projectPath, autoEditSceneId) {
 async function refreshActiveScenes() {
   const data = await apiFetch("/api/videos/scenes");
   state.activeVideoTitle = data.title || "Your Video";
+  state.activeStyle = data.style || "realistic";
+  markStyleChips("workspaceStyleChoices", state.activeStyle);
   state.scenes = data.scenes || [];
   document.getElementById("activeVideoTitle").textContent = state.activeVideoTitle;
   document.getElementById("activeVideoSubtitle").textContent =
@@ -2133,6 +2172,31 @@ function bindEvents() {
     });
   });
 
+  bindStyleChips("styleChoices", (style) => {
+    state.selectedStyle = style;
+    markStyleChips("styleChoices", style);
+  });
+
+  bindStyleChips("workspaceStyleChoices", async (style) => {
+    if (!state.activeProjectPath || style === state.activeStyle) {
+      markStyleChips("workspaceStyleChoices", state.activeStyle);
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/videos/style", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ project_path: state.activeProjectPath, style: style })
+      });
+      state.activeStyle = res.style || style;
+      markStyleChips("workspaceStyleChoices", state.activeStyle);
+      flashSaved("liveSavedBadge");
+    } catch (err) {
+      markStyleChips("workspaceStyleChoices", state.activeStyle);
+      showFriendlyError(err.message);
+    }
+  });
+
   document.getElementById("writeDraftBtn").addEventListener("click", async () => {
     const title = document.getElementById("newVideoTitle").value.trim() || "My New Video";
     const idea = document.getElementById("newVideoIdea").value.trim();
@@ -2151,7 +2215,8 @@ function bindEvents() {
           topic: idea,
           target_minutes: state.selectedMinutes,
           provider: document.getElementById("studioProvider").value,
-          visual_gen: document.getElementById("studioVisualGen").value
+          visual_gen: document.getElementById("studioVisualGen").value,
+          style: state.selectedStyle
         })
       });
       state.draftDir = res.draft_dir;

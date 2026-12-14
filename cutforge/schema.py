@@ -22,6 +22,8 @@ THEMES: dict[str, str] = {
     "green": "#7dd87d",
 }
 
+VALID_VIDEO_STYLES: tuple[str, ...] = ("realistic", "animation")
+DEFAULT_VIDEO_STYLE = "realistic"
 VALID_VISUAL_MODES: tuple[str, ...] = ("loop", "stretch", "still")
 VALID_SPEAKING_MODES: tuple[str, ...] = ("auto", "plate", "passthrough")
 VALID_CROP_PRESETS: tuple[str, ...] = ("full", "tight_center", "tight_left", "tight_right")
@@ -363,6 +365,7 @@ class ProjectSpec:
     character: str | None = None
     movie_meta: dict[str, Any] | None = None
     generation_meta: dict[str, Any] | None = None
+    style: str = DEFAULT_VIDEO_STYLE
     timings_files: dict[Path, TimingsFile] = field(default_factory=dict, repr=False)
     raw_data: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -381,6 +384,22 @@ class ProjectPaths:
     report_json_path: Path
     report_txt_path: Path
     frames_dir: Path
+
+
+def normalize_video_style_value(raw: Any) -> str | None:
+    """Return the canonical video style for `raw`, or None when invalid.
+
+    Missing/None values normalize to the default ("realistic") so legacy
+    projects and requests behave exactly as they did before v2.15.0.
+    """
+    if raw is None:
+        return DEFAULT_VIDEO_STYLE
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return DEFAULT_VIDEO_STYLE
+    return cleaned if cleaned in VALID_VIDEO_STYLES else None
 
 
 def canonical_treatment_dict(
@@ -1075,6 +1094,21 @@ def load_project(
     else:
         crossfade_seconds = float(crossfade_seconds)
 
+    # Video style (v2.15.0): "realistic" (default) or "animation". Projects
+    # written before the field existed load as "realistic" — zero behavior
+    # change for every existing project.
+    raw_style = raw.get("style", DEFAULT_VIDEO_STYLE)
+    style = normalize_video_style_value(raw_style)
+    if style is None:
+        issues.append(
+            ValidationIssue(
+                "error",
+                "project.style",
+                f"Invalid 'style' {raw_style!r}; expected one of: {', '.join(VALID_VIDEO_STYLES)}.",
+            )
+        )
+        style = DEFAULT_VIDEO_STYLE
+
     loop_guard = _parse_loop_guard(raw.get("loop_guard"), issues)
 
     tts_cmd = (
@@ -1725,6 +1759,7 @@ def load_project(
         character=proj_character,
         movie_meta=proj_movie_meta,
         generation_meta=proj_gen_meta,
+        style=style,
         timings_files=valid_timings_files,
         raw_data=raw,
     )

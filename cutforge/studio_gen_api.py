@@ -25,7 +25,7 @@ from .gen.workflow import approve_draft, generate_draft
 from .local_ai import probe_all_local_ai
 from .pipeline import BuildError, build_project
 from .provider_config import format_generating_with_header, list_provider_statuses, resolve_provider_key
-from .schema import safe_filename
+from .schema import DEFAULT_VIDEO_STYLE, normalize_video_style_value, safe_filename
 from .tts_local import default_local_tts_cmd, list_local_voices
 
 
@@ -136,6 +136,7 @@ class StudioGenController:
         target_minutes: float = 15.0,
         provider: str = DEFAULT_PROVIDER,
         visual_gen: str = "local",
+        style: str = "realistic",
         webcam_clips: list[str] | None = None,
         voice_name: str = "default",
         voice_speed: int = 100,
@@ -155,6 +156,12 @@ class StudioGenController:
         if mins <= 0:
             raise RequestValidationError(
                 f"Target minutes must be positive (got {mins:g})."
+            )
+
+        chosen_style = normalize_video_style_value(style)
+        if chosen_style is None:
+            raise RequestValidationError(
+                f"Video style must be 'realistic' or 'animation' (got {style!r})."
             )
 
         chosen_provider = (provider or DEFAULT_PROVIDER).strip().lower()
@@ -183,6 +190,7 @@ class StudioGenController:
             "provider": chosen_provider,
             "target_minutes": mins,
             "visual_gen": visual_gen or "local",
+            **({"style": chosen_style} if chosen_style != DEFAULT_VIDEO_STYLE else {}),
             "voice": {"name": (voice_name or "default").strip(), "speed": int(voice_speed or 100)},
             "canvas": {"width": 1280, "height": 720},
             "output": {"size_cap_mb": default_cap_mb},
@@ -214,6 +222,7 @@ class StudioGenController:
             "generating_with": report.get("generating_with")
             or format_generating_with_header(str(report.get("provider") or ""), str(report.get("model") or "")),
             "is_mock": bool(report.get("is_mock", report.get("provider") == "mock")),
+            "style": chosen_style,
             "target_minutes": mins,
             "total_words": report.get("total_words"),
             "estimated_minutes": report.get("estimated_minutes"),

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
-from ..schema import THEMES
+from ..schema import DEFAULT_VIDEO_STYLE, THEMES, VALID_VIDEO_STYLES, normalize_video_style_value
 
 
 VALID_TEMPLATES: tuple[str, ...] = ("training", "behind-the-mask", "short", "reel", "longform")
@@ -188,6 +188,7 @@ class GenerationRequest:
     presenter_id: str | None = None
     webcam_clips: tuple[str, ...] = ()
     visual_gen: str = "local"
+    style: str = DEFAULT_VIDEO_STYLE
     raw_voice_provided: bool = False
     raw_presenter_provided: bool = False
     tts_cmd: str | None = None
@@ -214,6 +215,7 @@ class GenerationRequest:
                 **({"presenter_id": self.presenter_id} if self.presenter_id else {}),
                 **({"webcam_clips": list(self.webcam_clips)} if self.webcam_clips else {}),
                 **({"visual_gen": self.visual_gen} if self.visual_gen != "local" else {}),
+                **({"style": self.style} if self.style != DEFAULT_VIDEO_STYLE else {}),
                 "voice": {
                     "name": self.voice.name,
                     "gender": self.voice.gender,
@@ -308,6 +310,14 @@ def parse_generation_request(
         visual_gen = "local"
     else:
         visual_gen = raw_visual_gen.strip().lower()
+
+    # Video style (v2.15.0): "realistic" default, or "animation"
+    style_val = normalize_video_style_value(raw.get("style", DEFAULT_VIDEO_STYLE))
+    if style_val is None:
+        errors.append(
+            f"Invalid 'style' {raw.get('style')!r}; expected one of: {', '.join(VALID_VIDEO_STYLES)}."
+        )
+        style_val = DEFAULT_VIDEO_STYLE
 
     # Optional explicit webcam_clips list (also merged with any sources[kind=='webcam'])
     parsed_webcam_clips: list[str] = []
@@ -486,6 +496,7 @@ def parse_generation_request(
         presenter_id=presenter_id,
         webcam_clips=tuple(parsed_webcam_clips),
         visual_gen=visual_gen,
+        style=style_val,
         raw_voice_provided=raw_voice_provided,
         raw_presenter_provided=raw_presenter_provided,
         tts_cmd=tts_cmd,
@@ -555,6 +566,7 @@ def apply_bank_presenter(request: GenerationRequest, resolved: Any) -> Generatio
         presenter_id=char.id,
         webcam_clips=request.webcam_clips,
         visual_gen=request.visual_gen,
+        style=request.style,
         raw_voice_provided=False,
         raw_presenter_provided=False,
         tts_cmd=request.tts_cmd,

@@ -52,6 +52,7 @@ class BuildReport:
     warnings: list[str]
     movie_report: dict[str, Any] | None = None
     generation: dict[str, Any] | None = None
+    style: str = "realistic"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -81,6 +82,7 @@ def format_human_report(report: BuildReport) -> str:
         f"Project:         {report.project_file}",
         f"Built (UTC):     {report.built_at_utc}",
         f"Tool version:    {report.tool_version}",
+        f"Video style:     {report.style}",
         f"Planned runtime: {report.planned_duration_seconds:.2f}s",
     ]
     if report.generation:

@@ -23,6 +23,32 @@ from .providers import (
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-2.1"
 GEMINI_INTERACTIONS_API_REVISION = "2026-05-20"
 
+# Video style direction for generated plates (v2.15.0). "realistic" is the
+# historical behavior: the plate prompt is used exactly as written, with no
+# added direction. "animation" appends one explicit directive so generated
+# plates come out as clean cel-shaded animation instead of photorealistic.
+ANIMATION_PLATE_DIRECTIVE = (
+    "Visual style: animated cartoon — clean cel-shaded animation, bold outlines, "
+    "flat vibrant colors, hand-drawn animated look. Not photorealistic; no live-action photography."
+)
+
+
+def styled_plate_prompt(prompt: str, style: str | None) -> str:
+    """Apply the project's video style to a generative plate prompt.
+
+    "realistic" (and any missing/unknown value, for backward compatibility)
+    returns `prompt` word-for-word unchanged. "animation" returns the prompt
+    with ANIMATION_PLATE_DIRECTIVE appended. Because both plate generators
+    cache on the prompt text, the styled prompt also separates their caches
+    between styles.
+    """
+    if not isinstance(style, str) or style.strip().lower() != "animation":
+        return prompt
+    clean = (prompt or "").strip()
+    if not clean:
+        return ANIMATION_PLATE_DIRECTIVE
+    return f"{clean} {ANIMATION_PLATE_DIRECTIVE}"
+
 
 def _resolve_gemini_image_auth() -> tuple[dict[str, str], tuple[str, ...]]:
     resolved = resolve_provider_key("gemini")

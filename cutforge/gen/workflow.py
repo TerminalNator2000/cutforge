@@ -556,6 +556,7 @@ def generate_draft(
             "title": request.title,
             "provider": last_result.provider,
             "model": last_result.model,
+            "style": request.style,
             "generating_with": format_generating_with_header(
                 last_result.provider,
                 last_result.model,

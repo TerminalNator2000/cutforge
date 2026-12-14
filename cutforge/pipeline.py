@@ -991,6 +991,7 @@ def check_project(
                             ),
                             composite=comp_cache_payload_chk,
                             speaking=spk_cache_payload,
+                            style=project.style,
                             tool_version=__version__,
                         )
                         cand_mp4 = paths.cache_dir / "segments" / f"{seg.id}_{expected_key}.mp4"
@@ -1368,6 +1369,7 @@ def plan_project(
             composite=composite_cache_payload,
             speaking=speaking_cache_payload,
             live_edit=seg.live_edit_cache_dict(),
+            style=project.style,
             tool_version=__version__,
         )
         cached_render_path = segments_cache_dir / f"{seg.id}_{cache_key}.mp4"
@@ -2774,6 +2776,7 @@ def build_project(
         warnings=list(plan.warnings),
         movie_report=movie_report_payload,
         generation=dict(plan.project.generation_meta) if plan.project.generation_meta else None,
+        style=plan.project.style,
     )
 
     human_summary = write_build_report(report, plan.paths.report_json_path, plan.paths.report_txt_path)

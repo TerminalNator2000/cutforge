@@ -88,9 +88,15 @@ def compute_segment_cache_key(
     composite: dict[str, Any] | None = None,
     speaking: dict[str, Any] | None = None,
     live_edit: dict[str, Any] | None = None,
+    style: str | None = None,
     tool_version: str = __version__,
 ) -> str:
-    """Compute the deterministic render cache key for a single segment."""
+    """Compute the deterministic render cache key for a single segment.
+
+    `style` (v2.15.0) is included whenever the caller supplies it so a
+    segment rendered in one video style can never be reused for the other
+    style. Callers that omit it (legacy paths) keep the pre-v2.15.0 key.
+    """
     payload: dict[str, Any] = {
         "visual_hash": visual_hash,
         "narration_hash": narration_hash,
@@ -114,4 +120,6 @@ def compute_segment_cache_key(
         payload["speaking"] = speaking
     if live_edit is not None:
         payload["live_edit"] = live_edit
+    if style is not None:
+        payload["style"] = str(style).strip().lower()
     return sha256_json(payload)[:24]

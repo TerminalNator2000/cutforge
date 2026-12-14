@@ -43,6 +43,12 @@
       "default": "local",
       "description": "Visual generator for non-webcam scenes: local deterministic slides/cards (default) or opt-in Gemini visual plates."
     },
+    "style": {
+      "type": "string",
+      "enum": ["realistic", "animation"],
+      "default": "realistic",
+      "description": "Video style for generated visual plates: realistic (default, photorealistic direction unchanged) or animation (clean cel-shaded animated/cartoon look)."
+    },
     "presenter_id": {
       "type": "string",
       "minLength": 1,
