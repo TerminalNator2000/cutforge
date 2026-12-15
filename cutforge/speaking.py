@@ -300,6 +300,56 @@ def _ensure_pcm16_mono_wav(audio_path: Path, tmp_dir: Path) -> Path:
     return out_wav
 
 
+# --- Envelope shaping (v2.16.1) ------------------------------------------------
+# Measured 2026-12-15 (Cyborg-Mouth-Sync-Measurement-2026-12-15.md): the driver's
+# TIMING is exact (lag 0 frames on 44/44 rendered segments across Eps. 12+13) — the
+# defects Mark saw were SHAPE, identical in both episodes:
+#   1. the mouth never fully closed in pauses (openness floor ~0.18-0.20 from the
+#      release-smoothing tail plus low-level audio passing the gate, then lifted
+#      by the old `norm ** 0.72` map);
+#   2. the top end pegged (the power map compressed dynamics so moderate and loud
+#      speech rendered nearly the same openness);
+#   3. syllabic transients blurred (derivative correlation ~0.52 vs bulk ~0.84).
+# The shaping below is the fix, applied in `extract_audio_envelope`:
+#   * LINEAR amplitude map (no power lift): driver 1.0 -> full open, mid values
+#     stay proportional instead of pegging toward the top;
+#   * asymmetric one-pole smoothing with a fast attack and a faster release, plus
+#     a transient-emphasis lead term that leans the smoothed value toward the raw
+#     envelope on fast changes, restoring syllabic edges;
+#   * a silence floor: shaped openness under ENVELOPE_SILENCE_FLOOR snaps to a
+#     true 0.0 (smoother state included), so pauses render a fully closed mouth.
+# The old 3.2 Hz "rhythm" modulation is removed: it fabricated periodic jaw
+# motion uncorrelated with the audio — exactly the motion that reads as bad sync.
+ENVELOPE_ATTACK = 0.75
+ENVELOPE_RELEASE = 0.55
+ENVELOPE_TRANSIENT_EMPHASIS = 0.30
+ENVELOPE_SILENCE_FLOOR = 0.08
+
+
+def shape_openness_envelope(raw_open: Sequence[float]) -> list[float]:
+    """Shape a raw per-frame openness series into the driver envelope (v2.16.1).
+
+    Pure function of the raw series so tests and the golden corpus exercise the
+    exact production shaping on synthetic fixtures. Input values are the linear
+    gate-normalized openness in [0.0, 1.0] (0.0 on pause frames).
+    """
+    shaped: list[float] = []
+    prev = 0.0
+    for val in raw_open:
+        target = min(1.0, max(0.0, float(val)))
+        k = ENVELOPE_ATTACK if target >= prev else ENVELOPE_RELEASE
+        cur = prev + k * (target - prev)
+        # Transient emphasis: on fast movement, lean toward the raw target so
+        # syllable onsets/offsets keep their edges instead of smearing.
+        cur += ENVELOPE_TRANSIENT_EMPHASIS * (target - cur)
+        cur = min(1.0, max(0.0, cur))
+        if cur < ENVELOPE_SILENCE_FLOOR:
+            cur = 0.0
+        shaped.append(cur)
+        prev = cur
+    return shaped
+
+
 def extract_audio_envelope(
     audio_path: Path,
     *,
@@ -371,31 +421,18 @@ def extract_audio_envelope(
                 pause_frames.append(idx)
             else:
                 norm = min(1.0, max(0.0, (r - gate) / span))
-                val = norm ** 0.72
-                raw_open.append(val)
+                # v2.16.1: linear amplitude map — the old `norm ** 0.72` lift
+                # compressed the driver's dynamic range and pegged the top end.
+                raw_open.append(norm)
                 if norm >= 0.35:
                     speech_frames.append(idx)
 
-    # Smooth attack/release for natural composed jaw motion
-    smoothed: list[float] = []
-    prev = 0.0
-    for val in raw_open:
-        if val >= prev:
-            cur = prev + 0.58 * (val - prev)
-        else:
-            cur = prev + 0.42 * (val - prev)
-        if cur < 0.03:
-            cur = 0.0
-        smoothed.append(min(1.0, cur))
-        prev = cur
-
-    if speech_frames and len(pause_frames) < max(1, total_frames // 20):
-        modulated: list[float] = []
-        for idx, val in enumerate(smoothed):
-            t = idx / float(fps)
-            rhythm = 0.55 + 0.45 * math.sin(2.0 * math.pi * 3.2 * t)
-            modulated.append(min(1.0, max(0.0, val * rhythm)))
-        smoothed = modulated
+    # v2.16.1 envelope shaping: fast asymmetric attack/release, transient
+    # emphasis, and a silence floor that snaps to a true closed mouth. (The
+    # pre-v2.16.1 chain — 0.58/0.42 smoothing, a 0.03 snap, and a 3.2 Hz rhythm
+    # modulation on pause-poor tracks — is removed; see the shaping note above
+    # `shape_openness_envelope`.)
+    smoothed = shape_openness_envelope(raw_open)
 
     return AudioEnvelope(
         duration=duration,

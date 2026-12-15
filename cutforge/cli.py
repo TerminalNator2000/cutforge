@@ -722,7 +722,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument(
         "--golden",
         action="store_true",
-        help="Run the v2.16 golden regression corpus (five real failure cases) instead of a project check; exit nonzero on any failure.",
+        help="Run the golden regression corpus (the real failure cases) instead of a project check; exit nonzero on any failure.",
     )
     _add_common_overrides(p_check)
     _add_bank_common(p_check)
@@ -1399,7 +1399,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     status = "PASS" if case["passed"] else "FAIL"
                     print(f"[GOLDEN {status}] {case['case']}: {case['details']}")
                 if golden_report["passed"]:
-                    print("GOLDEN OK: all five regression cases pass.")
+                    print("GOLDEN OK: all golden regression cases pass.")
                     return 0
                 print("GOLDEN FAILED: a golden regression case failed — this build is not shippable.", file=sys.stderr)
                 return 1

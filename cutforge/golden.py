@@ -1,6 +1,6 @@
-"""Golden regression corpus (v2.16 WS4).
+"""Golden regression corpus (v2.16 WS4; case 6 added v2.16.1).
 
-The five failure cases that actually shipped (or nearly shipped) bad presenter video,
+The failure cases that actually shipped (or nearly shipped) bad presenter video,
 encoded as deterministic synthetic fixtures + the production measurements that must
 catch them. Run with `cutforge check --golden`; any failure makes the command exit
 nonzero — a version with a golden failure is not shippable.
@@ -19,6 +19,11 @@ a failure):
      change the cache key.
   5. hinge_tuft_screening — the v2.13 plate defects (slotted jaw hinge, sub-lip tuft)
      must fail plate screening while the clean plate passes.
+  6. sync_shape          — Cyborg mouth-sync shape, measured 2026-12-15 across
+     Eps. 12+13: timing was exact (lag 0) but the envelope SHAPE was wrong — the
+     mouth never fully closed in pauses, the amplitude map pegged, and syllabic
+     transients blurred. Control: a replica of the pre-v2.16.1 shaping must fail
+     the same bounds the fixed shaping passes.
 
 Fixtures are drawn synthetically with Pillow at run time (deterministic, no binary
 assets), speech is synthesized with the stdlib `wave` module, and every assertion
@@ -43,10 +48,12 @@ from .gates import check_performance_gates
 from .performance import PROFILES, render_performance_plate_video
 from .speaking import (
     RegistrationMismatch,
+    extract_audio_envelope,
     measure_plate_geometry,
     render_speaking_plate_video,
     resolve_speaking_registration,
     screen_speaking_plate,
+    shape_openness_envelope,
     verify_darkening_profile,
 )
 
@@ -277,17 +284,255 @@ def case_hinge_tuft_screening(work: Path) -> dict[str, Any]:
     return _case_result("hinge_tuft_screening", passed, details)
 
 
+# ---------------------------------------------------------------------------
+# Case 6: sync shape (v2.16.1) — fixture + legacy-shaping negative control
+# ---------------------------------------------------------------------------
+
+SYNC_FPS = 24
+_SYNC_HEAD = 0.4
+_SYNC_BURST = 0.18
+_SYNC_GAP = 0.12
+_SYNC_N_BURSTS = 6
+_SYNC_TAIL_START = _SYNC_HEAD + _SYNC_N_BURSTS * (_SYNC_BURST + _SYNC_GAP)
+_SYNC_DURATION = 4.8
+_SYNC_GAP_NOISE = 0.05
+_SYNC_QUIET_NOISE = 0.004
+
+# Bounds calibrated 2026-12-15 on this fixture (legacy replica vs fixed shaping):
+# gap false-open 0.643 -> 0.071, mean silence openness 0.048 -> 0.009,
+# frames-to-zero after last burst 2 -> 0, derivative r 0.806 -> 0.897,
+# settled openness at norm 0.5: legacy 0.607 (the **0.72 lift) -> fixed 0.500.
+SYNC_GAP_FALSE_OPEN_MAX = 0.15
+SYNC_MEAN_SILENCE_MAX = 0.02
+SYNC_FRAMES_TO_ZERO_MAX = 1
+SYNC_DERIVATIVE_CORR_MIN = 0.86
+
+
+def _sync_burst_intervals() -> list[tuple[float, float, float]]:
+    return [
+        (_SYNC_HEAD + k * (_SYNC_BURST + _SYNC_GAP),
+         _SYNC_HEAD + k * (_SYNC_BURST + _SYNC_GAP) + _SYNC_BURST,
+         0.85 if k % 2 == 0 else 0.45)
+        for k in range(_SYNC_N_BURSTS)
+    ]
+
+
+def _sync_gap_intervals() -> list[tuple[float, float]]:
+    return [
+        (_SYNC_HEAD + k * (_SYNC_BURST + _SYNC_GAP) + _SYNC_BURST,
+         _SYNC_HEAD + k * (_SYNC_BURST + _SYNC_GAP) + _SYNC_BURST + _SYNC_GAP)
+        for k in range(_SYNC_N_BURSTS - 1)
+    ]
+
+
+def write_sync_fixture_wav(path: Path, *, seed: int = 11) -> Path:
+    """Speech bursts (alternating loud/moderate) over a TTS-like gap noise floor,
+    with near-silent head and tail — the shape conditions measured on 2026-12-15."""
+    sr = 16000
+    n = int(sr * _SYNC_DURATION)
+    state = seed * 2654435761 % (2**32)
+
+    def rnd() -> float:
+        nonlocal state
+        state = (1103515245 * state + 12345) % (2**31)
+        return state / float(2**31)
+
+    bursts = _sync_burst_intervals()
+    gaps = _sync_gap_intervals()
+    samples = bytearray()
+    for i in range(n):
+        t = i / sr
+        v: float | None = None
+        for (s, e, amp) in bursts:
+            if s <= t < e:
+                phase = (t - s) / _SYNC_BURST
+                env = math.sin(math.pi * phase) ** 1.5
+                freq = 110.0 + 30.0 * ((int(s * 10) * 37) % 5) / 4.0
+                tone = (
+                    0.65 * math.sin(2 * math.pi * freq * t)
+                    + 0.30 * math.sin(2 * math.pi * freq * 2.02 * t)
+                    + 0.18 * math.sin(2 * math.pi * freq * 2.99 * t)
+                )
+                noise = (rnd() * 2.0 - 1.0) * 0.22
+                v = amp * env * (tone * 0.8 + noise)
+                break
+        if v is None:
+            in_gap = any(s <= t < e for (s, e) in gaps)
+            v = (rnd() * 2.0 - 1.0) * (_SYNC_GAP_NOISE if in_gap else _SYNC_QUIET_NOISE)
+        iv = int(max(-1.0, min(1.0, v)) * 32767)
+        samples += struct.pack("<h", iv)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(samples))
+    return path
+
+
+def _sync_metrics(openness: list[float], rms: list[float]) -> dict[str, Any]:
+    total = len(openness)
+    bursts = [(s, e) for (s, e, _a) in _sync_burst_intervals()]
+    gaps = _sync_gap_intervals()
+
+    def in_any(t: float, ivs: list[tuple[float, float]]) -> bool:
+        return any(s <= t < e for (s, e) in ivs)
+
+    gap_frames = [i for i in range(total) if in_any((i + 0.5) / SYNC_FPS, gaps)]
+    silence_frames = [i for i in range(total) if not in_any((i + 0.5) / SYNC_FPS, bursts)]
+    tail_frames = [i for i in range(total) if (i + 0.5) / SYNC_FPS >= _SYNC_DURATION - 1.0]
+    false_open = (
+        sum(1 for i in gap_frames if openness[i] > 0.2) / len(gap_frames) if gap_frames else 0.0
+    )
+    last_burst_end = int(math.ceil(_SYNC_TAIL_START * SYNC_FPS))
+    to_zero = next((j - last_burst_end for j in range(last_burst_end, total) if openness[j] == 0.0), None)
+    do = [openness[i + 1] - openness[i] for i in range(total - 1)]
+    dr = [rms[i + 1] - rms[i] for i in range(total - 1)]
+    mo = sum(do) / len(do)
+    mr = sum(dr) / len(dr)
+    cov = sum((a - mo) * (b - mr) for a, b in zip(do, dr))
+    vo = sum((a - mo) ** 2 for a in do)
+    vr = sum((b - mr) ** 2 for b in dr)
+    deriv_r = cov / math.sqrt(vo * vr) if vo > 0 and vr > 0 else 0.0
+    return {
+        "gap_false_open_frac": round(false_open, 4),
+        "mean_silence_openness": round(
+            sum(openness[i] for i in silence_frames) / max(1, len(silence_frames)), 4
+        ),
+        "tail_max_openness": round(max((openness[i] for i in tail_frames), default=0.0), 4),
+        "frames_to_zero_after_last_burst": to_zero,
+        "derivative_corr": round(deriv_r, 4),
+    }
+
+
+def _legacy_envelope_from_rms(rms_vals: list[float], fps: int) -> list[float]:
+    """Faithful replica of the pre-v2.16.1 envelope chain (negative control):
+    percentile gate -> `norm ** 0.72` -> 0.58/0.42 smoothing with a 0.03 snap ->
+    3.2 Hz rhythm modulation on pause-poor tracks. RMS input is shaping-invariant,
+    so the replica runs on the production envelope's own `rms_per_frame`."""
+    total = len(rms_vals)
+    sorted_rms = sorted(rms_vals)
+    p15 = sorted_rms[int(0.15 * (len(sorted_rms) - 1))]
+    p95 = sorted_rms[int(0.95 * (len(sorted_rms) - 1))]
+    dyn = max(0.0, p95 - p15)
+    if p95 < 0.002:
+        return [0.0] * total
+    if dyn < 0.005:
+        gate = p95 * 0.25
+        span = max(1e-6, p95 - gate)
+    else:
+        gate = p15 + 0.10 * dyn
+        span = max(1e-6, p95 - gate)
+    raw_open: list[float] = []
+    speech_frames = 0
+    pause_frames = 0
+    for r in rms_vals:
+        if r <= gate:
+            raw_open.append(0.0)
+            pause_frames += 1
+        else:
+            norm = min(1.0, max(0.0, (r - gate) / span))
+            raw_open.append(norm ** 0.72)
+            if norm >= 0.35:
+                speech_frames += 1
+    smoothed: list[float] = []
+    prev = 0.0
+    for val in raw_open:
+        if val >= prev:
+            cur = prev + 0.58 * (val - prev)
+        else:
+            cur = prev + 0.42 * (val - prev)
+        if cur < 0.03:
+            cur = 0.0
+        smoothed.append(min(1.0, cur))
+        prev = cur
+    if speech_frames and pause_frames < max(1, total // 20):
+        smoothed = [
+            min(1.0, max(0.0, val * (0.55 + 0.45 * math.sin(2.0 * math.pi * 3.2 * (idx / float(fps))))))
+            for idx, val in enumerate(smoothed)
+        ]
+    return smoothed
+
+
+def _legacy_shape_from_norm(norm_series: list[float]) -> list[float]:
+    """Pre-v2.16.1 post-gate chain on an already gate-normalized series."""
+    smoothed: list[float] = []
+    prev = 0.0
+    for norm in norm_series:
+        val = min(1.0, max(0.0, norm)) ** 0.72
+        if val >= prev:
+            cur = prev + 0.58 * (val - prev)
+        else:
+            cur = prev + 0.42 * (val - prev)
+        if cur < 0.03:
+            cur = 0.0
+        smoothed.append(min(1.0, cur))
+        prev = cur
+    return smoothed
+
+
+def case_sync_shape(work: Path) -> dict[str, Any]:
+    wav = write_sync_fixture_wav(work / "sync_fixture.wav")
+    env = extract_audio_envelope(wav, fps=SYNC_FPS)
+    openness = list(env.openness_per_frame)
+    rms = list(env.rms_per_frame)
+    m = _sync_metrics(openness, rms)
+
+    # Amplitude-map proportionality on settled constant-norm series.
+    settled = {}
+    for level in (0.25, 0.5, 1.0):
+        settled[level] = shape_openness_envelope([level] * 60)[-1]
+    map_ok = (
+        0.19 <= settled[0.25] <= 0.31
+        and 0.44 <= settled[0.5] <= 0.56
+        and settled[1.0] >= 0.97
+        and settled[0.25] < settled[0.5] < settled[1.0]
+    )
+    checks = {
+        "gap_false_open_within_bound": m["gap_false_open_frac"] <= SYNC_GAP_FALSE_OPEN_MAX,
+        "mean_silence_within_bound": m["mean_silence_openness"] <= SYNC_MEAN_SILENCE_MAX,
+        "tail_fully_closed": m["tail_max_openness"] == 0.0,
+        "settles_to_zero_fast": (
+            m["frames_to_zero_after_last_burst"] is not None
+            and m["frames_to_zero_after_last_burst"] <= SYNC_FRAMES_TO_ZERO_MAX
+        ),
+        "derivative_corr_above_floor": m["derivative_corr"] >= SYNC_DERIVATIVE_CORR_MIN,
+        "amplitude_map_proportional": map_ok,
+    }
+
+    # Negative control: the pre-v2.16.1 shaping replica must FAIL these bounds.
+    legacy = _legacy_envelope_from_rms(rms, SYNC_FPS)
+    lm = _sync_metrics(legacy, rms)
+    legacy_settled_05 = _legacy_shape_from_norm([0.5] * 60)[-1]
+    legacy_failures = sum([
+        lm["gap_false_open_frac"] > SYNC_GAP_FALSE_OPEN_MAX,
+        lm["mean_silence_openness"] > SYNC_MEAN_SILENCE_MAX,
+        lm["derivative_corr"] < SYNC_DERIVATIVE_CORR_MIN,
+        legacy_settled_05 > 0.56,
+    ])
+    details: dict[str, Any] = {
+        **m,
+        "settled_openness": {str(k): round(v, 4) for k, v in settled.items()},
+        "checks": checks,
+        "legacy_control": {**lm, "settled_openness_at_0.5": round(legacy_settled_05, 4)},
+        "legacy_control_failures": legacy_failures,
+    }
+    passed = all(checks.values()) and legacy_failures >= 2
+    return _case_result("sync_shape", passed, details)
+
+
 GOLDEN_CASES = (
     case_cern_registration,
     case_shy_long_line,
     case_cyborg_loud_line,
     case_ep11_cache_keying,
     case_hinge_tuft_screening,
+    case_sync_shape,
 )
 
 
 def run_golden_corpus(work_dir: Path | None = None) -> dict[str, Any]:
-    """Run all five golden cases; returns {"passed": bool, "cases": [...]}."""
+    """Run all golden cases; returns {"passed": bool, "cases": [...]}."""
     results: list[dict[str, Any]] = []
     if work_dir is None:
         with tempfile.TemporaryDirectory(prefix="cutforge_golden_") as td:

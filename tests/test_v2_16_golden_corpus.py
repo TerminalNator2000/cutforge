@@ -1,6 +1,6 @@
 """CutForge v2.16 WS4 — golden regression corpus.
 
-The corpus (cutforge/golden.py) encodes the five real failure cases as deterministic
+The corpus (cutforge/golden.py) encodes the real failure cases as deterministic
 synthetic fixtures run through the REAL production measurements. These tests assert
 the corpus passes end-to-end and that each case's internal negative control actually
 bites (a case that cannot fail is not a test).
@@ -23,14 +23,14 @@ from cutforge.golden import (
 
 
 class TestGoldenCorpus(unittest.TestCase):
-    def test_corpus_all_five_cases_pass(self) -> None:
+    def test_corpus_all_cases_pass(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             report = run_golden_corpus(Path(td) / "golden")
         self.assertTrue(report["passed"], report)
         names = {c["case"] for c in report["cases"]}
         self.assertEqual(
             names,
-            {"cern_registration", "shy_long_line", "cyborg_loud_line", "ep11_cache_keying", "hinge_tuft_screening"},
+            {"cern_registration", "shy_long_line", "cyborg_loud_line", "ep11_cache_keying", "hinge_tuft_screening", "sync_shape"},
         )
 
     def test_cern_case_controls(self) -> None:
