@@ -1700,14 +1700,23 @@ def verify_darkening_profile(
 ) -> DarkeningProfileResult:
     """Verify that speech-peak darkening lands ON the measured lip seam (v2.16 WS3).
 
-    Extracts frames at the audio envelope's peak jaw-drop timestamps, builds the
-    aggregate per-row mean-luma profile over the central 60% of the measured mouth box
-    columns, and finds the darkest row (argmax of darkening). The check passes iff that
-    row lies inside the seam band
-    `[lip_line_y - margin, lower_lip_y + margin]` (margin = `band_margin_frac` of the
-    measured mouth height, in pixels) — i.e. the animation darkens where the plate's
-    mouth actually is, not above or below it. The geometry is the plate MEASUREMENT;
-    nothing about the render's own assumptions is consulted.
+    Extracts frames at the audio envelope's peak jaw-drop timestamps AND at its
+    closed-mouth reference timestamps, builds the aggregate per-row mean-luma
+    profile over the central 60% of the measured mouth box columns for both sets,
+    and profiles the DARKENING DELTA (reference luma minus peak luma, per row).
+    The check passes iff the delta's argmax row lies inside the seam band
+    `[lip_line_y - margin, lower_lip_y + margin]` (margin = `band_margin_frac` of
+    the measured mouth height, in pixels) — i.e. the animation darkens where the
+    plate's mouth actually is, not above or below it. The geometry is the plate
+    MEASUREMENT; nothing about the render's own assumptions is consulted.
+
+    The delta (reference vs peak) is the hardened mouth-gate doctrine: an
+    ABSOLUTE darkness profile is dominated by permanently dark plate features
+    (beard mass, jaw hardware, neck struts) that sit below the mouth on real
+    plates and never move — on the banked Cyborg plate the absolute profile
+    argmax lands on the chin hardware (y=368) for a CORRECT render whose
+    delta argmax sits on the seam band (y=317, measured 2026-12-15, White
+    House fence minis). The delta isolates what the animation itself darkens.
     """
     resolved_media = media_path.resolve()
     info = probe_media(resolved_media)
@@ -1734,7 +1743,7 @@ def verify_darkening_profile(
     env = extract_audio_envelope(
         audio_path, fps=int(round(info.fps or 30)), duration_override=duration
     )
-    peak_ts, _closed_ts = pick_peak_and_closed_timestamps(env, num_peaks=3)
+    peak_ts, closed_ts = pick_peak_and_closed_timestamps(env, num_peaks=3)
     if not peak_ts:
         return DarkeningProfileResult(
             passed=False,
@@ -1751,46 +1760,51 @@ def verify_darkening_profile(
     row_lo = max(0, my - int(round(mh * 0.6)))
     row_hi = min(H - 1, my + mh + int(round(mh * 1.2)))
 
-    profile: dict[int, float] = {}
-    frames_used = 0
     with tempfile.TemporaryDirectory(prefix="cutforge_darkprof_") as td:
         td_path = Path(td)
-        for idx, ts in enumerate(peak_ts):
-            frame_png = td_path / f"peak_{idx:02d}.png"
-            try:
-                run_ffmpeg(
-                    [
-                        "-ss",
-                        f"{ts:.3f}",
-                        "-i",
-                        str(resolved_media),
-                        "-frames:v",
-                        "1",
-                        "-f",
-                        "image2",
-                        str(frame_png),
-                    ],
-                    description=f"sample darkening-profile frame at {ts:.2f}s ({resolved_media.name})",
-                )
-            except FFmpegError:
-                continue
-            if not frame_png.is_file() or frame_png.stat().st_size == 0:
-                continue
-            with Image.open(frame_png) as im:
-                gray = im.convert("L")
-                if gray.size != (W, H):
-                    gray = gray.resize((W, H))
-                pix = gray.tobytes()
-            for y in range(row_lo, row_hi + 1):
-                base = y * W
-                total = 0
-                for x in range(cx0, cx1):
-                    total += pix[base + x]
-                mean_luma = total / float(cx1 - cx0)
-                profile[y] = profile.get(y, 0.0) + (255.0 - mean_luma)
-            frames_used += 1
 
-    if frames_used == 0 or not profile:
+        def _row_luma_sums(timestamps: tuple[float, ...], tag: str) -> tuple[dict[int, float], int]:
+            sums: dict[int, float] = {}
+            used = 0
+            for idx, ts in enumerate(timestamps):
+                frame_png = td_path / f"{tag}_{idx:02d}.png"
+                try:
+                    run_ffmpeg(
+                        [
+                            "-ss",
+                            f"{ts:.3f}",
+                            "-i",
+                            str(resolved_media),
+                            "-frames:v",
+                            "1",
+                            "-f",
+                            "image2",
+                            str(frame_png),
+                        ],
+                        description=f"sample darkening-profile frame at {ts:.2f}s ({resolved_media.name})",
+                    )
+                except FFmpegError:
+                    continue
+                if not frame_png.is_file() or frame_png.stat().st_size == 0:
+                    continue
+                with Image.open(frame_png) as im:
+                    gray = im.convert("L")
+                    if gray.size != (W, H):
+                        gray = gray.resize((W, H))
+                    pix = gray.tobytes()
+                for y in range(row_lo, row_hi + 1):
+                    base = y * W
+                    total = 0
+                    for x in range(cx0, cx1):
+                        total += pix[base + x]
+                    sums[y] = sums.get(y, 0.0) + total / float(cx1 - cx0)
+                used += 1
+            return sums, used
+
+        peak_sums, frames_used = _row_luma_sums(peak_ts, "peak")
+        ref_sums, ref_used = _row_luma_sums((closed_ts,), "closed")
+
+    if frames_used == 0 or not peak_sums:
         return DarkeningProfileResult(
             passed=False,
             argmax_y_px=None,
@@ -1799,18 +1813,38 @@ def verify_darkening_profile(
             peak_timestamps=tuple(float(t) for t in peak_ts),
             reason=f"Could not extract any speech-peak frames from '{resolved_media.name}'.",
         )
+    if ref_used == 0 or not ref_sums:
+        return DarkeningProfileResult(
+            passed=False,
+            argmax_y_px=None,
+            band_lo_px=band_lo,
+            band_hi_px=band_hi,
+            peak_timestamps=tuple(float(t) for t in peak_ts),
+            reason=(
+                f"Could not extract any closed-mouth reference frames from "
+                f"'{resolved_media.name}': the darkening profile is a reference-vs-peak "
+                f"delta and cannot be verified without the reference."
+            ),
+        )
+
+    # Darkening delta per row: how much darker the row is at speech peaks than
+    # in the closed-mouth reference. Static dark features cancel; only the
+    # animation's own darkening remains.
+    profile: dict[int, float] = {
+        y: ref_sums.get(y, 0.0) / ref_used - peak_sums[y] / frames_used for y in peak_sums
+    }
 
     argmax_y = float(max(profile, key=lambda y: profile[y]))
     passed = band_lo <= argmax_y <= band_hi
     if passed:
         reason = (
-            f"Darkening argmax at y={argmax_y:.1f}px sits inside the measured seam band "
+            f"Darkening-delta argmax at y={argmax_y:.1f}px sits inside the measured seam band "
             f"[{band_lo:.1f}px, {band_hi:.1f}px] (lip line {lip_px:.1f}px) across "
-            f"{frames_used} peak frame(s)."
+            f"{frames_used} peak frame(s) vs {ref_used} closed-mouth reference frame(s)."
         )
     else:
         reason = (
-            f"Darkening argmax at y={argmax_y:.1f}px is OUTSIDE the measured seam band "
+            f"Darkening-delta argmax at y={argmax_y:.1f}px is OUTSIDE the measured seam band "
             f"[{band_lo:.1f}px, {band_hi:.1f}px] (lip line {lip_px:.1f}px): the animation "
             f"darkens somewhere other than the plate's measured mouth."
         )

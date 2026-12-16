@@ -1,10 +1,12 @@
 """CutForge v2.16 WS3 — blocking segment gates with bounded auto-repair.
 
 Covers:
-  - `verify_darkening_profile`: a correct speaking render's speech-peak darkening peaks
-    inside the measured seam band; the SAME render checked against a geometry whose lip
-    line sits 25px lower FAILS (the Shy Faux debut failure mode — a gate is only worth
-    anything if it can disagree with the build's assumed line).
+  - `verify_darkening_profile`: a correct speaking render's speech-peak darkening DELTA
+    (closed-mouth reference vs peak) peaks inside the measured seam band; the SAME render
+    checked against a geometry whose lip line sits 25px lower FAILS (the Shy Faux debut
+    failure mode — a gate is only worth anything if it can disagree with the build's
+    assumed line); and a static dark hardware band below the mouth (the banked Cyborg
+    plate's jaw hardware) does NOT move the delta argmax (v2.16.2 regression).
   - Face-motion SSIM gate: animated render passes; frozen (silent-narration) render fails.
   - Anchor drift: a static render measures ~0; a panning render is measured and would
     breach the 2px/4s budget.
@@ -91,6 +93,34 @@ class TestWS3GateUnits(unittest.TestCase):
         self.assertFalse(res.passed, "gate must fail when its seam band is off the real mouth")
         self.assertIsNotNone(res.argmax_y_px)
         self.assertLess(res.argmax_y_px, res.band_lo_px)  # type: ignore[arg-type]
+
+    def test_darkening_profile_ignores_static_dark_hardware_below_mouth(self) -> None:
+        # v2.16.2 regression (White House fence minis, 2026-12-15): the banked
+        # Cyborg plate carries permanently dark jaw hardware BELOW the mouth.
+        # An absolute-darkness profile argmaxes on that hardware (y=368px on
+        # the 720p plate) and false-fails a CORRECT render; the gate profiles
+        # the reference-vs-peak darkening DELTA, in which static features
+        # cancel, and must still pass on the measured seam.
+        td = Path(self._td.name)
+        doctored = td / "spk_hardware.mp4"
+        mb = self.geom.measured_mouth_box
+        W, H = 640, 360
+        x0 = int((mb[0] + mb[2] * 0.2) * W)
+        x1 = int((mb[0] + mb[2] * 0.8) * W)
+        y0 = int(self.geom.lower_lip_y * H) + 18
+        y1 = min(H - 2, y0 + 44)
+        run_ffmpeg(
+            [
+                "-i", str(self.render),
+                "-vf", f"drawbox=x={x0}:y={y0}:w={x1 - x0}:h={y1 - y0}:color=black:t=fill",
+                "-c:a", "copy", str(doctored),
+            ],
+            description="composite static dark hardware band below the mouth",
+        )
+        res = verify_darkening_profile(doctored, self.wav, self.geom, duration=3.6)
+        self.assertTrue(res.passed, res.reason)
+        self.assertIsNotNone(res.argmax_y_px)
+        self.assertLess(res.argmax_y_px, y0)  # type: ignore[arg-type]
 
     def test_darkening_profile_roundtrip_geometry_dict(self) -> None:
         geom2 = measured_geometry_from_dict(self.geom.to_dict())
