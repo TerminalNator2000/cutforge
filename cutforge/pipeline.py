@@ -1618,6 +1618,68 @@ def _even_ceil(value: float) -> int:
     return n if n % 2 == 0 else n + 1
 
 
+# v2.17.0: push-ins/pull-outs are CENTER-LOCKED SUPERSAMPLED CROP zooms.
+# ffmpeg's zoompan quantizes its crop window to integer pixels at the
+# resolution it runs at; at native resolution (the Ep. 14 episode build
+# script's hand-rolled push_stage) or at the old 1.25x upscale, those
+# whole-pixel steps land unevenly frame to frame and the push-in reads on
+# screen as wandering / drifting instead of travelling straight (Mark's
+# flag on Ep. 14, 2026-12-16; the Dec 12 QC had already proven the center
+# formulas and anchors right - the remaining defect was quantization).
+# The replacement runs the SAME zoompan center formulas at the x4
+# supersampled resolution instead: the crop window's integer steps then
+# cost 1 supersampled px = 0.25 output px, the window stays centered by
+# construction at every frame, and a lanczos downscale to the project
+# size smooths what little quantization remains.
+ZOOM_SUPERSAMPLE_FACTOR = 4
+
+
+def _center_locked_zoom_filters(
+    W: int,
+    H: int,
+    FPS: int,
+    mode: str,
+    rate: float,
+    n_frames: int,
+    *,
+    still: bool = False,
+) -> list[str]:
+    """Filter list for a center-locked supersampled crop zoom.
+
+    Zoom semantics match the retired zoompan paths: push_in runs
+    1 -> 1+rate across the segment's full duration; pull_out runs the same
+    ramp in reverse (1+rate -> 1). `n_frames` is the segment's frame
+    count; the ramp denominator is n_frames-1 so the final frame lands on
+    the end zoom, as the zoompan 'on' ramp did. For still sources
+    (`still=True`) a loop+fps pair is inserted so the single frame becomes
+    a frame stream before the animated crop.
+    """
+    ss_w = W * ZOOM_SUPERSAMPLE_FACTOR
+    ss_h = H * ZOOM_SUPERSAMPLE_FACTOR
+    denom = max(1, n_frames - 1)
+    if mode == "push_in":
+        z_expr = f"1+{rate:.6f}*min(1,on/{denom})"
+    else:
+        z_expr = f"{1.0 + rate:.6f}-{rate:.6f}*min(1,on/{denom})"
+    filters = [
+        f"scale={ss_w}:{ss_h}:force_original_aspect_ratio=increase",
+        f"crop={ss_w}:{ss_h}",
+    ]
+    if still:
+        # zoompan generates the frame stream from the single still frame
+        # (d = the segment's full frame count); video paths feed it one
+        # frame at a time (d = 1) after their own fps stage.
+        d_frames = n_frames
+    else:
+        d_frames = 1
+    filters.append(
+        f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+        f":d={d_frames}:s={ss_w}x{ss_h}:fps={FPS}"
+    )
+    filters.append(f"scale={W}:{H}:flags=lanczos")
+    return filters
+
+
 def _build_visual_filter_chain(
     plan: EpisodePlan,
     seg: PlannedSegment,
@@ -1663,18 +1725,14 @@ def _build_visual_filter_chain(
         if mode == "still":
             in_args = ["-i", str(seg.visual_path)]
             total_frames = max(1, math.ceil(dur * FPS))
-            up_w = int(round(W * 1.25))
-            up_w += up_w % 2
-            up_h = int(round(H * 1.25))
-            up_h += up_h % 2
-            zoom_step = 0.12 / max(1, total_frames)
             vf = (
-                f"[0:v]scale={up_w}:{up_h}:force_original_aspect_ratio=increase,"
-                f"crop={up_w}:{up_h},"
-                f"zoompan=z='min(zoom+{zoom_step:.8f},1.12)':"
-                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                f"d={total_frames}:s={W}x{H}:fps={FPS},"
-                f"setsar=1,trim=duration={dur:.6f},setpts=PTS-STARTPTS[vbase]"
+                "[0:v]"
+                + ",".join(
+                    _center_locked_zoom_filters(
+                        W, H, FPS, "push_in", 0.12, total_frames, still=True
+                    )
+                )
+                + f",setsar=1,trim=duration={dur:.6f},setpts=PTS-STARTPTS[vbase]"
             )
             return in_args, vf
         raise BuildError(f"Unsupported visual mode: {mode!r}")
@@ -1704,21 +1762,13 @@ def _build_visual_filter_chain(
             filters.append(f"crop={crop_box.w}:{crop_box.h}:{crop_box.x}:{crop_box.y}")
 
         if zoom.mode in ("push_in", "pull_out"):
-            up_w = _even_ceil(W * (1.0 + zoom.rate + 0.02))
-            up_h = _even_ceil(H * (1.0 + zoom.rate + 0.02))
             n_frames = max(2, int(math.ceil(dur * FPS)))
-            if zoom.mode == "push_in":
-                z_expr = f"1+{zoom.rate:.6f}*min(1,on/{n_frames - 1})"
-            else:
-                z_expr = f"{1.0 + zoom.rate:.6f}-{zoom.rate:.6f}*min(1,on/{n_frames - 1})"
             filters.extend(
                 [
                     f"fps={FPS}",
                     f"trim=duration={dur:.6f}",
                     "setpts=PTS-STARTPTS",
-                    f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase",
-                    f"crop={up_w}:{up_h}",
-                    f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={FPS}",
+                    *_center_locked_zoom_filters(W, H, FPS, zoom.mode, zoom.rate, n_frames),
                     "setsar=1",
                     f"fps={FPS}",
                     f"trim=duration={dur:.6f}",
@@ -1759,13 +1809,7 @@ def _build_visual_filter_chain(
             pad_filter = f"tpad=stop_mode=clone:stop_duration={extra:.3f}"
 
         if zoom.mode in ("push_in", "pull_out"):
-            up_w = _even_ceil(W * (1.0 + zoom.rate + 0.02))
-            up_h = _even_ceil(H * (1.0 + zoom.rate + 0.02))
             n_frames = max(2, int(math.ceil(dur * FPS)))
-            if zoom.mode == "push_in":
-                z_expr = f"1+{zoom.rate:.6f}*min(1,on/{n_frames - 1})"
-            else:
-                z_expr = f"{1.0 + zoom.rate:.6f}-{zoom.rate:.6f}*min(1,on/{n_frames - 1})"
             filters.append(f"fps={FPS}")
             if pad_filter:
                 filters.append(pad_filter)
@@ -1773,9 +1817,7 @@ def _build_visual_filter_chain(
                 [
                     f"trim=duration={dur:.6f}",
                     "setpts=PTS-STARTPTS",
-                    f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase",
-                    f"crop={up_w}:{up_h}",
-                    f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps={FPS}",
+                    *_center_locked_zoom_filters(W, H, FPS, zoom.mode, zoom.rate, n_frames),
                     "setsar=1",
                     f"fps={FPS}",
                     f"trim=duration={dur:.6f}",
@@ -1820,18 +1862,11 @@ def _build_visual_filter_chain(
             )
         else:
             total_frames = max(2, math.ceil(dur * FPS))
-            headroom = max(1.25, 1.0 + eff_rate + 0.05)
-            up_w = _even_ceil(W * headroom)
-            up_h = _even_ceil(H * headroom)
-            if eff_mode == "push_in":
-                z_expr = f"1+{eff_rate:.6f}*min(1,on/{total_frames - 1})"
-            else:
-                z_expr = f"{1.0 + eff_rate:.6f}-{eff_rate:.6f}*min(1,on/{total_frames - 1})"
             filters.extend(
                 [
-                    f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase",
-                    f"crop={up_w}:{up_h}",
-                    f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s={W}x{H}:fps={FPS}",
+                    *_center_locked_zoom_filters(
+                        W, H, FPS, eff_mode, eff_rate, total_frames, still=True
+                    ),
                     "setsar=1",
                     f"trim=duration={dur:.6f}",
                     "setpts=PTS-STARTPTS",

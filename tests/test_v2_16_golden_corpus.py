@@ -30,7 +30,7 @@ class TestGoldenCorpus(unittest.TestCase):
         names = {c["case"] for c in report["cases"]}
         self.assertEqual(
             names,
-            {"cern_registration", "shy_long_line", "cyborg_loud_line", "ep11_cache_keying", "hinge_tuft_screening", "sync_shape"},
+            {"cern_registration", "shy_long_line", "cyborg_loud_line", "ep11_cache_keying", "hinge_tuft_screening", "sync_shape", "zoom_stability"},
         )
 
     def test_cern_case_controls(self) -> None:

@@ -24,6 +24,13 @@ a failure):
      mouth never fully closed in pauses, the amplitude map pegged, and syllabic
      transients blurred. Control: a replica of the pre-v2.16.1 shaping must fail
      the same bounds the fixed shaping passes.
+  7. zoom_stability      — Ep. 14, 2026-12-16: push-ins still wandered on
+     screen (Mark's eye) although the Dec 12 affine QC had proven the zoompan
+     center formulas/anchors right — the remaining defect was zoompan's
+     integer-pixel crop quantization at native/1.25x resolution. The v2.17.0
+     chain must contain no zoompan, must supersample x4, and must center the
+     animated crop by construction. Control: a replica of the retired
+     zoompan chain must fail the same checks.
 
 Fixtures are drawn synthetically with Pillow at run time (deterministic, no binary
 assets), speech is synthesized with the stdlib `wave` module, and every assertion
@@ -521,6 +528,43 @@ def case_sync_shape(work: Path) -> dict[str, Any]:
     return _case_result("sync_shape", passed, details)
 
 
+def case_zoom_stability(work: Path) -> dict[str, Any]:
+    from .pipeline import ZOOM_SUPERSAMPLE_FACTOR, _center_locked_zoom_filters
+
+    ss_w, ss_h = W * ZOOM_SUPERSAMPLE_FACTOR, H * ZOOM_SUPERSAMPLE_FACTOR
+
+    def chain_ok(chain: str) -> bool:
+        # The invariant after the 2026-12-16 mechanism measurement: zoompan
+        # may only run at the x4 supersampled size (never at output size),
+        # always followed by the lanczos downscale.
+        return (
+            f"zoompan" in chain
+            and f"s={ss_w}x{ss_h}" in chain
+            and f"s={W}x{H}" not in chain
+            and f"scale={W}:{H}:flags=lanczos" in chain
+        )
+
+    checks: dict[str, bool] = {}
+    for mode, ramp in (
+        ("push_in", f"1+0.070000*min(1,on/191)"),
+        ("pull_out", f"1.070000-0.070000*min(1,on/191)"),
+    ):
+        for still in (False, True):
+            chain = ",".join(
+                _center_locked_zoom_filters(W, H, 24, mode, 0.07, 192, still=still)
+            )
+            checks[f"{mode}_still={still}_chain"] = chain_ok(chain)
+            checks[f"{mode}_still={still}_ramp"] = ramp in chain
+    # Negative control: the retired zoompan chain must fail the same checks.
+    legacy_chain = (
+        f"scale=800:450:force_original_aspect_ratio=increase,crop=800:450,"
+        f"zoompan=z='min(zoom+0.000625,1.12)':x='iw/2-(iw/zoom/2)':"
+        f"y='ih/2-(ih/zoom/2)':d=192:s={W}x{H}:fps=24"
+    )
+    checks["legacy_zoompan_control_fails"] = not chain_ok(legacy_chain)
+    return _case_result("zoom_stability", all(checks.values()), checks)
+
+
 GOLDEN_CASES = (
     case_cern_registration,
     case_shy_long_line,
@@ -528,6 +572,7 @@ GOLDEN_CASES = (
     case_ep11_cache_keying,
     case_hinge_tuft_screening,
     case_sync_shape,
+    case_zoom_stability,
 )
 
 
