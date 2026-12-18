@@ -458,3 +458,572 @@ def run_segment_gates(
             else f"Presenter gate(s) failed: {', '.join(failed)}."
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Presenter zoom integrity gate (v2.18.0).
+#
+# The v2.17.0 acceptance measured the center-locked zoom on STATIC content
+# (synthetic charts, desk surfaces): worst drift 0.393px/4s. It never measured
+# a presenter's FACE under the zoom. On 2026-12-18 the fake-interview mini's
+# assembly pass put a push-in on every one of its seven short segments over
+# gate-verified performance renders; the desk-surface drift instrument
+# decomposed the motion and passed it, but on the delivered file the host's
+# face grew 5-12% inside every segment and snapped back at every cut, and on
+# the tight-crop segment the face centre migrated 26px vertically while the
+# face progressively departed from any clean scaled copy of itself. Mark
+# caught it at his gate ("zoom drift and distorting my face throughout the
+# whole video") and the piece was burned down under the standing rule:
+# patch the code, burn the video, reshoot. This gate is the patch. It tracks
+# the presenter's face (bank-registered mouth geometry expanded to the face
+# box) through the TREATED render and blocks delivery when the zoom does
+# anything to the face beyond a clean, centred, isotropic ramp at a
+# presenter-safe rate:
+#   - scale fidelity: measured face scale tracks the nominal zoom ramp;
+#   - anisotropy: the face is never stretched unevenly (sx vs sy);
+#   - centre integrity: the face centre follows the centre-locked radial
+#     path the zoom predicts, within the standing 2px/4s drift budget
+#     (plus a small tracker-noise floor);
+#   - scale velocity: the nominal ramp may not change the face's scale
+#     faster than PRESENTER_ZOOM_MAX_SCALE_RATE_PER_S — episode grammar
+#     push-ins run ~0.07 over 8s+ (~0.9%/s); the burned mini ran up to
+#     0.12 over 1.52s (~7.9%/s), a visible lurch on a face.
+PRESENTER_ZOOM_SCALE_TOLERANCE = 0.03
+PRESENTER_ZOOM_ANISOTROPY_TOLERANCE = 0.025
+PRESENTER_ZOOM_CENTRE_NOISE_PX = 3.0
+PRESENTER_ZOOM_MAX_SCALE_RATE_PER_S = 0.04
+_PRESENTER_ZOOM_SAMPLE_FRACS = (0.08, 0.29, 0.50, 0.71, 0.92)
+_PRESENTER_ZOOM_TRACK_MAD_CEILING = 42.0
+
+
+def _zoom_ramp_value(mode: str, rate: float, frac: float) -> float:
+    """Nominal zoom factor at segment fraction `frac` (the zoompan 'on' ramp)."""
+    f = min(1.0, max(0.0, frac))
+    if mode == "push_in":
+        return 1.0 + rate * f
+    if mode == "pull_out":
+        return (1.0 + rate) - rate * f
+    return 1.0
+
+
+def _relative_box_after_crop(
+    rel_box: tuple[float, float, float, float],
+    crop_box: tuple[int, int, int, int] | None,
+    src_w: int,
+    src_h: int,
+) -> tuple[float, float, float, float]:
+    """Map a frame-relative box through a source-pixel crop box."""
+    if crop_box is None:
+        return rel_box
+    cx, cy, cw, ch = (float(v) for v in crop_box)
+    mx, my, mw, mh = rel_box
+    x0 = (mx * src_w - cx) / cw
+    y0 = (my * src_h - cy) / ch
+    x1 = ((mx + mw) * src_w - cx) / cw
+    y1 = ((my + mh) * src_h - cy) / ch
+    x0c = min(max(x0, 0.0), 0.998)
+    y0c = min(max(y0, 0.0), 0.998)
+    x1c = min(max(x1, x0c + 0.002), 1.0)
+    y1c = min(max(y1, y0c + 0.002), 1.0)
+    return (x0c, y0c, x1c - x0c, y1c - y0c)
+
+
+def _mad(a: Image.Image, b: Image.Image) -> float:
+    return _mean_abs_diff(a, b)
+
+
+def _track_face_patch(
+    frame: Image.Image,
+    template: Image.Image,
+    expected_centre: tuple[float, float],
+    nominal_scale: float,
+    *,
+    search_px: int = 16,
+    coarse_scales: tuple[float, ...] | None = None,
+) -> dict[str, Any] | None:
+    """Best-fit (centre, sx, sy) of `template` inside `frame` (grayscale, same
+    working resolution). Coarse-to-fine MAD search around the nominal scale,
+    in the spirit of `measure_anchor_drift` extended with scale. Returns
+    {"cx", "cy", "sx", "sy", "mad"} in working-resolution units, or None when
+    no acceptable match exists."""
+    W, H = frame.size
+    tw0, th0 = template.size
+
+    def _score(cx: float, cy: float, sx: float, sy: float) -> float | None:
+        w = max(6, int(round(tw0 * sx)))
+        h = max(6, int(round(th0 * sy)))
+        x0 = int(round(cx - w / 2.0))
+        y0 = int(round(cy - h / 2.0))
+        if x0 < 0 or y0 < 0 or x0 + w > W or y0 + h > H:
+            return None
+        cand = frame.crop((x0, y0, x0 + w, y0 + h))
+        tpl = template.resize((w, h), Image.BILINEAR)
+        return _mad(tpl, cand)
+
+    ex, ey = expected_centre
+    best: tuple[float, float, float, float] | None = None  # (mad, cx, cy, s)
+    if coarse_scales:
+        # Wide first pass for callers that do not know the incoming scale
+        # (cut-continuity checks): find the scale neighbourhood, then let
+        # the standard fine pass refine around it.
+        coarse_step = max(4, search_px // 8)
+        for s_abs in coarse_scales:
+            for dy in range(-search_px, search_px + 1, coarse_step):
+                for dx in range(-search_px, search_px + 1, coarse_step):
+                    sc = _score(ex + dx, ey + dy, s_abs, s_abs)
+                    if sc is not None and (best is None or sc < best[0]):
+                        best = (sc, ex + dx, ey + dy, s_abs)
+        if best is not None:
+            ex, ey = best[1], best[2]
+            nominal_scale = best[3]
+    for s_mult in (0.94, 0.97, 1.0, 1.03, 1.06):
+        s = nominal_scale * s_mult
+        for dy in range(-search_px, search_px + 1, 3):
+            for dx in range(-search_px, search_px + 1, 3):
+                sc = _score(ex + dx, ey + dy, s, s)
+                if sc is not None and (best is None or sc < best[0]):
+                    best = (sc, ex + dx, ey + dy, s)
+    if best is None:
+        return None
+    _m, bcx, bcy, bs = best
+    for dy in range(-2, 3):
+        for dx in range(-2, 3):
+            sc = _score(bcx + dx, bcy + dy, bs, bs)
+            if sc is not None and sc < _m:
+                _m, bcx, bcy = sc, bcx + dx, bcy + dy
+    # Independent axis scales around the fitted centre (anisotropy probe):
+    # a joint grid, not a greedy per-axis pass — the template's MAD landscape
+    # is shallower along one axis than the other, and a greedy fit biases the
+    # first axis (measured +0.03 sy bias on a genuinely uniform zoom).
+    sx_best, sy_best = bs, bs
+    cur = _m
+    for mx_ in (0.97, 0.985, 1.0, 1.015, 1.03):
+        for my_ in (0.97, 0.985, 1.0, 1.015, 1.03):
+            sc = _score(bcx, bcy, bs * mx_, bs * my_)
+            if sc is not None and sc < cur:
+                cur = sc
+                sx_best, sy_best = bs * mx_, bs * my_
+    if cur > _PRESENTER_ZOOM_TRACK_MAD_CEILING:
+        return None
+    return {"cx": bcx, "cy": bcy, "sx": sx_best, "sy": sy_best, "mad": cur}
+
+
+def check_presenter_zoom_integrity(
+    render_path: Path,
+    source_path: Path,
+    mouth_box: tuple[float, float, float, float],
+    *,
+    zoom_mode: str,
+    zoom_rate: float,
+    duration: float,
+    crop_box: tuple[int, int, int, int] | None = None,
+    mirror: bool = False,
+) -> dict[str, Any]:
+    """Blocking measured gate: a zoom applied to a presenter segment must be a
+    clean, centred, isotropic ramp on the presenter's FACE (v2.18.0).
+
+    `render_path` is the treated segment render; `source_path` the untreated
+    visual it was rendered from: the face template is taken from it, and the
+    face is tracked through it at the same timestamps so the presenter's own
+    performance sway is compensated out of every measurement (the zoom is
+    judged on what IT does to the face, not on the performance). Source time
+    is taken as segment time (loop/stretch at speed 1). `mouth_box` is the bank-registered
+    relative geometry for the presenter. Returns a gate dict with "status"
+    ("pass" | "fail" | "skipped"), per-sample face tracks, and the worst
+    measured offenders."""
+    base: dict[str, Any] = {
+        "zoom_mode": zoom_mode,
+        "zoom_rate": round(float(zoom_rate), 4),
+        "scale_rate_per_s": round(abs(float(zoom_rate)) / max(0.05, float(duration)), 4),
+        "samples": [],
+    }
+    if zoom_mode not in ("push_in", "pull_out") or zoom_rate <= 0:
+        return {**base, "status": "skipped", "reason": "No zoom treatment to verify."}
+    if base["scale_rate_per_s"] > PRESENTER_ZOOM_MAX_SCALE_RATE_PER_S:
+        return {
+            **base,
+            "status": "fail",
+            "reason": (
+                f"Zoom {zoom_mode} at rate {zoom_rate:.3f} over {duration:.2f}s changes the "
+                f"presenter's face scale at {base['scale_rate_per_s'] * 100:.1f}%/s, above the "
+                f"{PRESENTER_ZOOM_MAX_SCALE_RATE_PER_S * 100:.0f}%/s presenter cap: on a face "
+                "that reads as a lurch, not a push-in."
+            ),
+        }
+    rinfo = probe_media(render_path)
+    W = int(rinfo.width or 0)
+    H = int(rinfo.height or 0)
+    dur = float(duration or rinfo.duration or 0.0)
+    if rinfo.is_image or not rinfo.has_video or W <= 0 or H <= 0 or dur < 1.0:
+        return {
+            **base,
+            "status": "skipped",
+            "reason": "Segment too short or not a video render; face track not measurable.",
+        }
+    sinfo = probe_media(source_path)
+    src_w = int(sinfo.width or W)
+    src_h = int(sinfo.height or H)
+
+    work_w = min(W, 640)
+    scale_back = W / float(work_w)
+    work_h = max(2, int(round(H * work_w / W)))
+
+    with tempfile.TemporaryDirectory(prefix="cutforge_zoomgate_") as td:
+        td_path = Path(td)
+        fracs = list(_PRESENTER_ZOOM_SAMPLE_FRACS)
+        t0 = fracs[0] * dur
+        # Reference (no-zoom) view of the source at the first sample time.
+        ref_src = _extract_frame(source_path, min(t0, max(0.0, (sinfo.duration or t0) - 0.05)), td_path / "ref.png")
+        if ref_src is None:
+            return {**base, "status": "fail", "reason": "Zoom gate could not extract the source reference frame."}
+        if crop_box is not None:
+            cx, cy, cw, ch = crop_box
+            ref_src = ref_src.crop((cx, cy, cx + cw, cy + ch))
+        ref_view = ref_src.resize((W, H), Image.LANCZOS)
+        if mirror:
+            ref_view = ref_view.transpose(Image.FLIP_LEFT_RIGHT)
+        mapped_mouth = _relative_box_after_crop(mouth_box, crop_box, src_w, src_h)
+        face_box = _face_box_for_mouth(mapped_mouth, W, H)
+        template_full = ref_view.crop(face_box).convert("L")
+        ref_work = ref_view.convert("L").resize((work_w, work_h), Image.BILINEAR)
+        tpl_work = template_full.resize(
+            (max(6, int(round(template_full.width / scale_back))),
+             max(6, int(round(template_full.height / scale_back)))),
+            Image.BILINEAR,
+        )
+        fx0 = (face_box[0] + face_box[2]) / 2.0 / scale_back
+        fy0 = (face_box[1] + face_box[3]) / 2.0 / scale_back
+
+        samples: list[dict[str, Any]] = []
+        track_failed = False
+        prev_work_centre: tuple[float, float] | None = None
+        prev_src_centre: tuple[float, float] | None = None
+        last_src_fit: dict[str, Any] | None = None
+        src_dur = float(sinfo.duration or 0.0)
+        for i, frac in enumerate(fracs):
+            t = frac * dur
+            im = _extract_frame(render_path, t, td_path / f"s{i}.png")
+            if im is None:
+                track_failed = True
+                break
+            work = im.convert("L").resize((work_w, work_h), Image.BILINEAR)
+            nominal_rel = _zoom_ramp_value(zoom_mode, zoom_rate, frac) / _zoom_ramp_value(
+                zoom_mode, zoom_rate, fracs[0]
+            )
+            # `expected` and the tracker live in WORKING resolution; the
+            # report samples are scaled back to full resolution. (A unit
+            # mix-up here — propagating the full-res centre into the
+            # working-res search — made the search window never fit and
+            # failed the gate closed on a clean render, 2026-12-18.)
+            expected = (fx0, fy0) if prev_work_centre is None else prev_work_centre
+            fit = _track_face_patch(work, tpl_work, expected, nominal_rel)
+            if fit is None:
+                track_failed = True
+                break
+            prev_work_centre = (fit["cx"], fit["cy"])
+            # Sway compensation: track the SAME template in the untreated
+            # source at the same timestamp. The presenter's own performance
+            # motion (head sway) is intended content, not zoom error — the
+            # first version of this gate judged the treated track against
+            # the radial model alone and failed a clean render on the
+            # performer's sway (measured +6px on seg000 of the reshoot,
+            # 2026-12-18). The evaluation below subtracts the source track.
+            src_fit: dict[str, Any] | None = None
+            st = 0.0 if sinfo.is_image else min(t, max(0.0, src_dur - 0.05))
+            src_im = _extract_frame(source_path, st, td_path / f"src{i}.png")
+            if src_im is not None:
+                if crop_box is not None:
+                    cx, cy, cw, ch = crop_box
+                    src_im = src_im.crop((cx, cy, cx + cw, cy + ch))
+                src_view = src_im.resize((W, H), Image.LANCZOS)
+                if mirror:
+                    src_view = src_view.transpose(Image.FLIP_LEFT_RIGHT)
+                src_work = src_view.convert("L").resize((work_w, work_h), Image.BILINEAR)
+                src_expected = (fx0, fy0) if prev_src_centre is None else prev_src_centre
+                src_fit = _track_face_patch(src_work, tpl_work, src_expected, 1.0)
+                if src_fit is not None:
+                    prev_src_centre = (src_fit["cx"], src_fit["cy"])
+                    last_src_fit = src_fit
+            if src_fit is None:
+                src_fit = last_src_fit  # fall back to the last good source track
+            sample = {
+                "t": round(t, 3),
+                "frac": frac,
+                "cx": fit["cx"] * scale_back,
+                "cy": fit["cy"] * scale_back,
+                "sx": fit["sx"],
+                "sy": fit["sy"],
+                "mad": round(float(fit["mad"]), 3),
+            }
+            if src_fit is not None:
+                sample["src_cx"] = src_fit["cx"] * scale_back
+                sample["src_cy"] = src_fit["cy"] * scale_back
+                sample["src_sx"] = src_fit["sx"]
+                sample["src_sy"] = src_fit["sy"]
+            samples.append(sample)
+    if track_failed or len(samples) < 3:
+        return {
+            **base,
+            "status": "fail",
+            "samples": samples,
+            "reason": "Zoom gate could not track the presenter's face through the treated render; an unverifiable presenter zoom cannot ship.",
+        }
+
+    def _src_mean(s: dict[str, Any]) -> float:
+        if "src_sx" in s and "src_sy" in s:
+            return (s["src_sx"] + s["src_sy"]) / 2.0
+        return 1.0
+
+    s0 = (samples[0]["sx"] + samples[0]["sy"]) / 2.0
+    src0 = _src_mean(samples[0])
+    ratio0 = (s0 / src0) if src0 > 0 else s0
+    c0x, c0y = samples[0]["cx"], samples[0]["cy"]
+    sc0x = samples[0].get("src_cx", c0x)
+    sc0y = samples[0].get("src_cy", c0y)
+    anchor_x, anchor_y = W / 2.0, H / 2.0
+    max_scale_err = 0.0
+    max_aniso = 0.0
+    max_resid = 0.0
+    failures: list[str] = []
+    scale_errs: list[float] = []
+    scale_failures: list[str] = []
+    centre_failures: list[str] = []
+    centre_gross = False
+    median_scale_err = 0.0
+    for s in samples:
+        s_mean = (s["sx"] + s["sy"]) / 2.0
+        src_mean = _src_mean(s)
+        # Zoom-attributable scale: treated scale with the source's own scale
+        # wobble (performance sway) divided out, normalised at the first sample.
+        s_rel = (s_mean / src_mean) / ratio0 if src_mean > 0 and ratio0 > 0 else 1.0
+        nominal_rel = _zoom_ramp_value(zoom_mode, zoom_rate, s["frac"]) / _zoom_ramp_value(
+            zoom_mode, zoom_rate, fracs[0]
+        )
+        s["scale_rel"] = round(float(s_rel), 4)
+        s["nominal_rel"] = round(float(nominal_rel), 4)
+        err = abs(s_rel - nominal_rel)
+        max_scale_err = max(max_scale_err, err)
+        scale_errs.append(err)
+        if err > PRESENTER_ZOOM_SCALE_TOLERANCE:
+            scale_failures.append(
+                f"face scale {s_rel:.3f} vs nominal {nominal_rel:.3f} at t={s['t']:.2f}s (err {err:.3f} > {PRESENTER_ZOOM_SCALE_TOLERANCE}, fit MAD {s['mad']:.1f})"
+            )
+        aniso = abs(s["sx"] / s["sy"] - 1.0) if s["sy"] > 0 else 1.0
+        s["anisotropy"] = round(float(aniso), 4)
+        # Predicted centre: the radial centre-locked path PLUS the source's
+        # own sway at this timestamp, magnified by the absolute zoom factor.
+        z_abs = _zoom_ramp_value(zoom_mode, zoom_rate, s["frac"])
+        sway_x = (s.get("src_cx", sc0x) - sc0x) * z_abs
+        sway_y = (s.get("src_cy", sc0y) - sc0y) * z_abs
+        pred_x = anchor_x + (c0x - anchor_x) * nominal_rel + sway_x
+        pred_y = anchor_y + (c0y - anchor_y) * nominal_rel + sway_y
+        resid = math.hypot(s["cx"] - pred_x, s["cy"] - pred_y)
+        s["centre_residual_px"] = round(float(resid), 2)
+        max_resid = max(max_resid, resid)
+        span = max(0.0, s["t"] - samples[0]["t"])
+        allowed = PRESENTER_ZOOM_CENTRE_NOISE_PX + DRIFT_BUDGET_PX_PER_4S * span / 4.0
+        if resid > allowed:
+            if resid > 2.0 * allowed:
+                centre_gross = True
+            centre_failures.append(
+                f"face centre residual {resid:.1f}px at t={s['t']:.2f}s exceeds the drift budget "
+                f"({allowed:.1f}px allowed over {span:.2f}s at {DRIFT_BUDGET_PX_PER_4S:.0f}px/4s): "
+                "the zoom drags the face off its centre-locked path"
+            )
+    # Anisotropy is judged on the least-squares TREND of log(sx/sy) across the
+    # samples, not per-sample readings: at small zoom factors the template
+    # fit's per-sample anisotropy noise reaches ~0.03 even on a render that is
+    # uniform by construction (measured on a PIL uniform-zoom control), while
+    # a real anisotropic stretch grows monotonically with the ramp and the
+    # trend captures it at full strength.
+    if len(samples) >= 3:
+        xs = [s["frac"] for s in samples]
+        ys = [
+            (math.log(s["sx"] / s["sy"]) if s["sy"] > 0 else 0.0)
+            - (
+                math.log(s["src_sx"] / s["src_sy"])
+                if s.get("src_sy", 0) > 0 and s.get("src_sx", 0) > 0
+                else 0.0
+            )
+            for s in samples
+        ]
+        n = float(len(xs))
+        mx_ = sum(xs) / n
+        my_ = sum(ys) / n
+        denom = sum((x - mx_) ** 2 for x in xs)
+        slope = (
+            sum((x - mx_) * (y - my_) for x, y in zip(xs, ys)) / denom if denom > 0 else 0.0
+        )
+        intercept = my_ - slope * mx_
+        trend_first = intercept + slope * xs[0]
+        trend_last = intercept + slope * xs[-1]
+        max_aniso = abs(math.exp(trend_last - trend_first) - 1.0)
+        if max_aniso > PRESENTER_ZOOM_ANISOTROPY_TOLERANCE:
+            failures.append(
+                f"face anisotropy trend {max_aniso:.3f} across the ramp "
+                f"(sx/sy drifts from {math.exp(trend_first):.3f} to {math.exp(trend_last):.3f}): "
+                "the zoom stretches the face unevenly"
+            )
+    # Adjudication: one sample can be a tracker collapse rather than evidence
+    # about the render — measured on a clean core-chain render, a single
+    # mid-ramp sample fit at 0.99 with MAD 7.8 while its neighbours fit the
+    # ramp within 0.007 at MAD ~3. A real defect is CONTINUOUS: it bends the
+    # median or repeats across samples. Scale fidelity therefore fails when
+    # the median error exceeds tolerance or >= 2 samples do; centre drift
+    # fails when >= 2 samples exceed the budget (a monotonic drift fails
+    # repeatedly as it grows) or one sample exceeds it grossly (> 2x).
+    if scale_errs:
+        ordered = sorted(scale_errs)
+        median_scale_err = ordered[len(ordered) // 2]
+        if median_scale_err > PRESENTER_ZOOM_SCALE_TOLERANCE or len(scale_failures) >= 2:
+            failures.extend(scale_failures[:3])
+    if len(centre_failures) >= 2 or centre_gross:
+        failures.extend(centre_failures[:3])
+    base["samples"] = samples
+    base["median_scale_error"] = round(float(median_scale_err), 4)
+    base["max_scale_error"] = round(float(max_scale_err), 4)
+    base["max_anisotropy"] = round(float(max_aniso), 4)
+    base["max_centre_residual_px"] = round(float(max_resid), 2)
+    if failures:
+        return {
+            **base,
+            "status": "fail",
+            "reason": "Presenter zoom integrity failed: " + "; ".join(failures[:3]) + ".",
+        }
+    return {
+        **base,
+        "status": "pass",
+        "reason": (
+            f"Face tracked across {len(samples)} samples: scale median error {median_scale_err:.3f}, worst {max_scale_err:.3f} "
+            f"(tol {PRESENTER_ZOOM_SCALE_TOLERANCE}), anisotropy trend <= {max_aniso:.3f} "
+            f"(tol {PRESENTER_ZOOM_ANISOTROPY_TOLERANCE}), centre residual <= {max_resid:.1f}px "
+            f"within the {DRIFT_BUDGET_PX_PER_4S:.0f}px/4s budget."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Presenter cut-continuity gate (v2.18.0, assembly level).
+#
+# The per-segment zoom gate verifies each zoom is clean. It cannot see the
+# defect that dominated the burned fake-interview mini: the SAWTOOTH. Every
+# segment restarted its push-in ramp at 1.00, so the host's face grew
+# 5-12% inside every segment and snapped back at every cut — seven ramps in
+# 28 seconds — and one segment cut to a tight crop that made the face ~1.5x
+# its size in every neighbouring segment. Per segment, each zoom was
+# nominal; across the cuts, the face pumped. This gate measures the
+# presenter's face scale at the end of one segment and the start of the
+# next (same template, so the scales share units) and blocks assembly when
+# the face jumps by more than PRESENTER_CUT_SCALE_JUMP_TOLERANCE across a
+# cut between adjacent segments of the same presenter. Episode grammar is
+# safe: a 0.07 push-in ending one segment and a fresh segment starting at
+# 1.00 is a ~6.5% step, inside tolerance; a cut to a genuinely different
+# plate/angle makes the template unmatchable and the pair is SKIPPED
+# (unmeasurable is not a failure — the gate only judges what it can see).
+PRESENTER_CUT_SCALE_JUMP_TOLERANCE = 0.10
+_CUT_COARSE_SCALES = (0.55, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.05)
+
+
+def check_presenter_cut_continuity(
+    prev_render: Path,
+    prev_source: Path,
+    next_render: Path,
+    mouth_box: tuple[float, float, float, float],
+    *,
+    prev_crop_box: tuple[int, int, int, int] | None = None,
+    mirror: bool = False,
+) -> dict[str, Any]:
+    """Face-scale continuity across one cut between same-presenter segments.
+
+    The face template is built from the PREVIOUS segment's untreated source;
+    both renders are tracked with it, so the two fitted scales share units
+    and their ratio is the on-screen face-size jump at the cut. Returns a
+    gate dict: "pass" | "fail" | "skipped" (template unmatchable on either
+    side — a different plate/angle — is skipped, never failed)."""
+    pinfo = probe_media(prev_render)
+    ninfo = probe_media(next_render)
+    W = int(pinfo.width or 0)
+    H = int(pinfo.height or 0)
+    pdur = float(pinfo.duration or 0.0)
+    ndur = float(ninfo.duration or 0.0)
+    if (
+        pinfo.is_image or ninfo.is_image or not pinfo.has_video or not ninfo.has_video
+        or W <= 0 or H <= 0 or pdur < 0.5 or ndur < 0.5
+        or int(ninfo.width or 0) != W or int(ninfo.height or 0) != H
+    ):
+        return {"status": "skipped", "reason": "Cut pair not measurable (media mismatch or too short)."}
+    sinfo = probe_media(prev_source)
+    src_w = int(sinfo.width or W)
+    src_h = int(sinfo.height or H)
+    work_w = min(W, 640)
+    scale_back = W / float(work_w)
+    work_h = max(2, int(round(H * work_w / W)))
+
+    with tempfile.TemporaryDirectory(prefix="cutforge_cutgate_") as td:
+        td_path = Path(td)
+        ref_t = 0.0 if sinfo.is_image else min(pdur * 0.5, max(0.0, (sinfo.duration or pdur) - 0.05))
+        ref_src = _extract_frame(prev_source, ref_t, td_path / "ref.png")
+        if ref_src is None:
+            return {"status": "skipped", "reason": "Cut gate could not extract the reference frame."}
+        if prev_crop_box is not None:
+            cx, cy, cw, ch = prev_crop_box
+            ref_src = ref_src.crop((cx, cy, cx + cw, cy + ch))
+        ref_view = ref_src.resize((W, H), Image.LANCZOS)
+        if mirror:
+            ref_view = ref_view.transpose(Image.FLIP_LEFT_RIGHT)
+        mapped_mouth = _relative_box_after_crop(mouth_box, prev_crop_box, src_w, src_h)
+        face_box = _face_box_for_mouth(mapped_mouth, W, H)
+        template_full = ref_view.crop(face_box).convert("L")
+        tpl_work = template_full.resize(
+            (max(6, int(round(template_full.width / scale_back))),
+             max(6, int(round(template_full.height / scale_back)))),
+            Image.BILINEAR,
+        )
+        fx0 = (face_box[0] + face_box[2]) / 2.0 / scale_back
+        fy0 = (face_box[1] + face_box[3]) / 2.0 / scale_back
+
+        def _track(render: Path, t: float, expected: tuple[float, float], name: str):
+            im = _extract_frame(render, t, td_path / f"{name}.png")
+            if im is None:
+                return None
+            work = im.convert("L").resize((work_w, work_h), Image.BILINEAR)
+            return _track_face_patch(
+                work, tpl_work, expected, 1.0, search_px=48, coarse_scales=_CUT_COARSE_SCALES
+            )
+
+        prev_fit = _track(prev_render, pdur * 0.92, (fx0, fy0), "prev")
+        if prev_fit is None:
+            return {"status": "skipped", "reason": "Cut gate could not track the face at the end of the previous segment."}
+        next_fit = _track(
+            next_render, ndur * 0.08, (prev_fit["cx"], prev_fit["cy"]), "next"
+        )
+        if next_fit is None:
+            return {"status": "skipped", "reason": "Cut gate could not track the face at the start of the next segment (different plate/angle reads as unmeasurable, not a failure)."}
+    prev_scale = (prev_fit["sx"] + prev_fit["sy"]) / 2.0
+    next_scale = (next_fit["sx"] + next_fit["sy"]) / 2.0
+    if prev_scale <= 0:
+        return {"status": "skipped", "reason": "Cut gate measured a degenerate previous face scale."}
+    jump = abs(next_scale / prev_scale - 1.0)
+    result = {
+        "prev_scale": round(float(prev_scale), 4),
+        "next_scale": round(float(next_scale), 4),
+        "jump": round(float(jump), 4),
+        "tolerance": PRESENTER_CUT_SCALE_JUMP_TOLERANCE,
+    }
+    if jump > PRESENTER_CUT_SCALE_JUMP_TOLERANCE:
+        return {
+            **result,
+            "status": "fail",
+            "reason": (
+                f"Face scale jumps {jump * 100:.0f}% across the cut "
+                f"({prev_scale:.2f} -> {next_scale:.2f}), beyond the "
+                f"{PRESENTER_CUT_SCALE_JUMP_TOLERANCE * 100:.0f}% continuity tolerance: "
+                "the presenter's face pumps at the edit (the ramp-sawtooth / punch-in "
+                "discontinuity the v1 mini shipped)."
+            ),
+        }
+    return {
+        **result,
+        "status": "pass",
+        "reason": f"Face scale continuous across the cut ({prev_scale:.2f} -> {next_scale:.2f}, jump {jump * 100:.1f}%).",
+    }

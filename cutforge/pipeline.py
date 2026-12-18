@@ -63,7 +63,11 @@ from .schema import (
     resolve_presenter_placement,
     safe_filename,
 )
-from .gates import run_segment_gates
+from .gates import (
+    check_presenter_cut_continuity,
+    check_presenter_zoom_integrity,
+    run_segment_gates,
+)
 from .staged_build import (
     compute_build_fingerprint,
     load_manifest,
@@ -2803,6 +2807,186 @@ def _conservative_repair(seg: "PlannedSegment") -> "PlannedSegment":
     return replace(seg, speaking=new_spk)
 
 
+def _run_presenter_cut_gate(
+    plan: "EpisodePlan",
+    *,
+    db_path: Path | None = None,
+) -> None:
+    """v2.18.0 assembly-level presenter cut-continuity gate.
+
+    For every pair of ADJACENT segments carrying the same banked presenter,
+    measure the presenter's face scale at the end of the first segment and
+    the start of the second (`check_presenter_cut_continuity`) and block
+    assembly when the face jumps across the cut — the ramp-sawtooth /
+    punch-in discontinuity that dominated the burned fake-interview mini
+    (face +52% and +42% at two of its cuts). Pairs whose face cannot be
+    tracked on both sides (a genuinely different plate/angle) are skipped,
+    never failed. A pair with no banked mouth_box is likewise UNMEASURABLE
+    and skipped, never failed: mouth geometry is a casting-time registration
+    the pair may legitimately lack (covered-mouth pairs shipped that way),
+    and an unmeasurable cut is not a failed cut — the gate only judges what
+    it can see. (The per-segment zoom gate is stricter by design: a zoom is
+    an affirmative treatment, so an unverifiable presenter zoom blocks.)
+    Raises BuildError listing every failed cut.
+    """
+    mouth_cache: dict[str, tuple[float, float, float, float] | None] = {}
+    failures: list[str] = []
+    prev: tuple["PlannedSegment", str, tuple[int, int, int, int] | None] | None = None
+    for seg in plan.segments:
+        pair_id = seg.spec.presenter_id or plan.project.presenter_id
+        if not pair_id:
+            prev = None
+            continue
+        if pair_id not in mouth_cache:
+            try:
+                db = resolve_bank_db_path(
+                    db_path, search_roots=(plan.project.base_dir,), require_exists=True
+                )
+                rec = get_character(pair_id, db_path=db)
+            except BankError as exc:
+                raise BuildError(
+                    f"Presenter cut gate: cannot resolve banked pair '{pair_id}' for "
+                    f"segment '{seg.spec.id}': {exc}"
+                )
+            mouth_cache[pair_id] = rec.mouth_box
+            if rec.mouth_box is None:
+                print(
+                    f"  [GATE SKIP]  presenter cut gate: banked pair '{pair_id}' has no "
+                    "mouth_box — face continuity unmeasurable, skipped (not failed)"
+                )
+        if mouth_cache[pair_id] is None:
+            prev = None
+            continue
+        vt = seg.spec.visual_treatment
+        crop_box: tuple[int, int, int, int] | None = None
+        if vt is not None:
+            cb = resolve_crop_box(
+                vt.crop,
+                seg.visual_info.width or plan.project.width,
+                seg.visual_info.height or plan.project.height,
+                plan.project.width,
+                plan.project.height,
+            )
+            if cb is not None:
+                crop_box = (cb.x, cb.y, cb.w, cb.h)
+        if prev is not None and prev[1] == pair_id:
+            prev_seg, _pid, prev_crop = prev
+            prev_vt = prev_seg.spec.visual_treatment
+            result = check_presenter_cut_continuity(
+                prev_seg.cached_render_path,
+                prev_seg.visual_path,
+                seg.cached_render_path,
+                mouth_cache[pair_id],
+                prev_crop_box=prev_crop,
+                mirror=(prev_vt.mirror if prev_vt is not None else False),
+            )
+            if result["status"] == "fail":
+                failures.append(f"{prev_seg.spec.id} -> {seg.spec.id}: {result['reason']}")
+            elif result["status"] == "pass":
+                print(
+                    f"  [GATE PASS]  cut {prev_seg.spec.id} -> {seg.spec.id} "
+                    f"(presenter cut continuity, jump {result['jump'] * 100:.1f}%)"
+                )
+            else:
+                print(
+                    f"  [GATE SKIP]  cut {prev_seg.spec.id} -> {seg.spec.id} "
+                    f"({result['reason']})"
+                )
+        prev = (seg, pair_id, crop_box)
+    if failures:
+        raise BuildError(
+            "Presenter cut-continuity gate failed: " + " | ".join(failures)
+        )
+
+
+def _run_presenter_zoom_gate(
+    plan: "EpisodePlan",
+    seg: "PlannedSegment",
+    *,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """v2.18.0: blocking presenter zoom-integrity gate for treated segments.
+
+    Applies whenever a segment that carries a banked presenter (its own
+    `presenter_id`, or the project's) receives a zoom — in an assembly pass
+    over a performance render (the fake-interview mini failure, 2026-12-18)
+    or directly on a speaking segment. The gate measures the presenter's
+    FACE in the treated render (`check_presenter_zoom_integrity`); a failure
+    is a hard `SegmentGateFailure` in the gated path and in the plain path
+    alike — assembly never receives a presenter segment whose zoom was not
+    verified on the face itself. Returns None when no zoom applies or the
+    segment carries no presenter.
+    """
+    vt = seg.spec.visual_treatment
+    zoom = vt.zoom if vt is not None else ZoomSpec("none", 0.0)
+    zoom_specified = vt.zoom_specified if vt is not None else False
+    if seg.speaking is not None:
+        # Speaking renders force zoom "none" when no treatment was requested
+        # (render_segment substitutes a locked-off treatment), so the still
+        # default below never applies to them.
+        eff_mode, eff_rate = (zoom.mode, zoom.rate) if vt is not None else ("none", 0.0)
+    elif seg.spec.visual.mode == "still" and not zoom_specified:
+        # Mirrors _build_visual_filter_chain: an unspecified still treatment
+        # defaults to a 0.12 push-in, treated or not.
+        eff_mode, eff_rate = "push_in", 0.12
+    else:
+        eff_mode, eff_rate = zoom.mode, zoom.rate
+    if eff_mode not in ("push_in", "pull_out") or eff_rate <= 0:
+        return None
+    pair_id = seg.spec.presenter_id or plan.project.presenter_id
+    if not pair_id:
+        return None
+    try:
+        db = resolve_bank_db_path(
+            db_path, search_roots=(plan.project.base_dir,), require_exists=True
+        )
+        rec = get_character(pair_id, db_path=db)
+    except BankError as exc:
+        raise BuildError(
+            f"Presenter zoom gate: cannot resolve banked pair '{pair_id}' for "
+            f"segment '{seg.spec.id}': {exc}"
+        )
+    if rec.mouth_box is None:
+        raise BuildError(
+            f"Presenter zoom gate: banked pair '{pair_id}' has no mouth_box, so the "
+            f"zoom on segment '{seg.spec.id}' cannot be verified on the face. Set it "
+            f"with `cutforge bank set-mouth-box {pair_id} x,y,w,h`."
+        )
+    src_w = seg.visual_info.width or plan.project.width
+    src_h = seg.visual_info.height or plan.project.height
+    crop_box: tuple[int, int, int, int] | None = None
+    if vt is not None:
+        cb = resolve_crop_box(
+            vt.crop, src_w, src_h, plan.project.width, plan.project.height
+        )
+        if cb is not None:
+            crop_box = (cb.x, cb.y, cb.w, cb.h)
+    result = check_presenter_zoom_integrity(
+        seg.cached_render_path,
+        seg.visual_path,
+        rec.mouth_box,
+        zoom_mode=eff_mode,
+        zoom_rate=eff_rate,
+        duration=seg.duration,
+        crop_box=crop_box,
+        mirror=(vt.mirror if vt is not None else False),
+    )
+    entry = {
+        "segment_id": seg.spec.id,
+        "mode": "presenter_zoom",
+        "profile": None,
+        "passed": result["status"] == "pass",
+        "gates": {"presenter_zoom_integrity": result},
+        "reason": result["reason"],
+    }
+    return {
+        "passed": entry["passed"],
+        "attempts": [entry],
+        "final": entry,
+        "repaired": False,
+    }
+
+
 def _render_with_gates(
     plan: "EpisodePlan",
     seg: "PlannedSegment",
@@ -2810,6 +2994,7 @@ def _render_with_gates(
     fonts: "ResolvedFonts | None",
     max_repairs: int = 2,
     resumed_verified: "set[str] | None" = None,
+    db_path: Path | None = None,
 ) -> tuple["PlannedSegment", dict[str, Any], bool]:
     """Render one presenter segment and run its blocking gates (v2.16 WS3).
 
@@ -2866,6 +3051,15 @@ def _render_with_gates(
                 current.speaking.performance_lock if current.composite_layers is None else None
             ),
         )
+        zoom_report = _run_presenter_zoom_gate(plan, current, db_path=db_path)
+        if zoom_report is not None:
+            zentry = zoom_report["final"]
+            gate["gates"]["presenter_zoom_integrity"] = zentry["gates"][
+                "presenter_zoom_integrity"
+            ]
+            if not zentry["passed"]:
+                gate["passed"] = False
+                gate["reason"] = zentry["reason"]
         gate["attempt"] = attempt
         attempts.append(gate)
         if gate["passed"]:
@@ -3026,11 +3220,19 @@ def build_project(
             if _is_gated:
                 # v2.16 WS3: presenter segments are gated before they may reach assembly.
                 seg, gate_report, hit = _render_with_gates(
-                    plan, seg, fonts=fonts, resumed_verified=resumed_verified
+                    plan, seg, fonts=fonts, resumed_verified=resumed_verified, db_path=db_path
                 )
                 print(f"  [GATE PASS]  segment '{seg.spec.id}' ({len(gate_report['attempts'])} attempt(s))")
             else:
                 _, hit = render_segment(plan, seg, fonts=fonts)
+                gate_report = _run_presenter_zoom_gate(plan, seg, db_path=db_path)
+                if gate_report is not None:
+                    if gate_report["passed"]:
+                        print(
+                            f"  [GATE PASS]  segment '{seg.spec.id}' (presenter zoom integrity)"
+                        )
+                    else:
+                        raise SegmentGateFailure(seg.spec.id, gate_report["attempts"])
         except BuildError as exc:
             record_failure(
                 manifest,
@@ -3094,6 +3296,7 @@ def build_project(
     write_manifest(mpath, manifest)
 
     if only_set is None:
+        _run_presenter_cut_gate(plan, db_path=db_path)
         _emit_progress("Finishing…", total_segs + 1, total_segs + 2)
         # Step 4: Assemble master
         print("Assembling master...")
